@@ -12,13 +12,16 @@ on:
       - .github/workflows/build_and_release.yml
       - config.ini
       - build.sh
+
 jobs:
   build-and-release:
     defaults:
       run:
         shell: bash
+
     permissions:
       contents: write
+
     strategy:
       fail-fast: false
       matrix:
@@ -29,23 +32,81 @@ jobs:
           - arch: x86_64
             runner_arch: X64
             release_label: release-x86
+            cache_host: 172.16.0.135
+
           - arch: aarch64
             runner_arch: ARM64
             release_label: release-arm
+            cache_host: 192.168.0.2
 
     runs-on:
       - self-hosted
       - Linux
       - ${{ matrix.runner_arch }}
       - cpu
+
     container:
       image: quay.io/ascend/cann:${{ matrix.cann_version }}-${{ matrix.npu_hardware }}-ubuntu22.04-py3.12
+      volumes:
+        - /var/cache/ccache:/root/.cache/ccache
+
+    env:
+      CCACHE_DIR: /root/.cache/ccache
+      CCACHE_MAXSIZE: 5G
+      CCACHE_CACHE_HOST: ${{ matrix.cache_host }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           submodules: recursive
+
+      # 安装 ccache
+      - name: Install and configure ccache
+        env:
+          CCACHE_HTTP_PASSWORD: ${{ matrix.arch == 'aarch64' && secrets.CCACHE_ARM_HTTP_PASSWORD || secrets.CCACHE_X86_HTTP_PASSWORD }}
+        run: |
+          set -e
+
+          apt-get update
+          apt-get install -y ccache
+
+          mkdir -p "${CCACHE_DIR}"
+          mkdir -p /tmp/ccache-bin
+
+          # 编译器通过 ccache 调用
+          ln -sf "$(command -v ccache)" /tmp/ccache-bin/gcc
+          ln -sf "$(command -v ccache)" /tmp/ccache-bin/g++
+          ln -sf "$(command -v ccache)" /tmp/ccache-bin/cc
+          ln -sf "$(command -v ccache)" /tmp/ccache-bin/c++
+
+          # 生成 HTTP secondary storage URL
+          python3 - <<'PY'
+          import os
+          import urllib.parse
+
+          password = urllib.parse.quote(
+              os.environ["CCACHE_HTTP_PASSWORD"],
+              safe=""
+          )
+
+          host = os.environ["CCACHE_CACHE_HOST"]
+
+          url = f"http://ccache:{password}@{host}:8080/cache/"
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"CCACHE_SECONDARY_STORAGE={url}\n")
+
+          print(f"Remote ccache server: {host}:8080")
+          PY
+
+          echo "===== ccache version ====="
+          ccache --version
+
+          echo "===== ccache configuration ====="
+          ccache --show-config
+
+          ccache -z
 
       - name: Install dependency
         run: |
@@ -55,47 +116,92 @@ jobs:
       - name: Build SGL-Kernel-NPU for a3
         if: matrix.npu_hardware != '950'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
-            python3 setup.py --arch-version 2201 --ops all --artifact wheel
-          "
+          env -i \
+            PATH="/tmp/ccache-bin:${PATH}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            CCACHE_MAXSIZE="${CCACHE_MAXSIZE}" \
+            CCACHE_SECONDARY_STORAGE="${CCACHE_SECONDARY_STORAGE}" \
+            CCACHE_PREFIX="" \
+            bash --login -c "
+              export PATH=/tmp/ccache-bin:\${PATH} &&
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
+              python3 setup.py --arch-version 2201 --ops all --artifact wheel
+            "
 
       - name: Build SGL-Kernel-NPU for 950
         if: matrix.npu_hardware == '950'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
-            python3 setup.py --arch-version 3510 --ops all --artifact wheel
-          "
+          env -i \
+            PATH="/tmp/ccache-bin:${PATH}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            CCACHE_MAXSIZE="${CCACHE_MAXSIZE}" \
+            CCACHE_SECONDARY_STORAGE="${CCACHE_SECONDARY_STORAGE}" \
+            bash --login -c "
+              export PATH=/tmp/ccache-bin:\${PATH} &&
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
+              python3 setup.py --arch-version 3510 --ops all --artifact wheel
+            "
+
       - name: Build Attentions
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a attentions
-          "
+          env -i \
+            PATH="/tmp/ccache-bin:${PATH}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            CCACHE_MAXSIZE="${CCACHE_MAXSIZE}" \
+            CCACHE_SECONDARY_STORAGE="${CCACHE_SECONDARY_STORAGE}" \
+            bash --login -c "
+              export PATH=/tmp/ccache-bin:\${PATH} &&
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a attentions
+            "
 
       - name: Build Torch-Memory-Saver
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a memory-saver
-          "
+          env -i \
+            PATH="/tmp/ccache-bin:${PATH}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            CCACHE_MAXSIZE="${CCACHE_MAXSIZE}" \
+            CCACHE_SECONDARY_STORAGE="${CCACHE_SECONDARY_STORAGE}" \
+            bash --login -c "
+              export PATH=/tmp/ccache-bin:\${PATH} &&
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a memory-saver
+            "
 
       - name: Build DeepEP for a3
         if: matrix.npu_hardware == 'a3'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a deepep
-          "
+          env -i \
+            PATH="/tmp/ccache-bin:${PATH}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            CCACHE_MAXSIZE="${CCACHE_MAXSIZE}" \
+            CCACHE_SECONDARY_STORAGE="${CCACHE_SECONDARY_STORAGE}" \
+            bash --login -c "
+              export PATH=/tmp/ccache-bin:\${PATH} &&
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a deepep
+            "
 
       - name: Build DeepEP for 950
         if: matrix.npu_hardware == '950'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a deepep Ascend950
-          "
+          env -i \
+            PATH="/tmp/ccache-bin:${PATH}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            CCACHE_MAXSIZE="${CCACHE_MAXSIZE}" \
+            CCACHE_SECONDARY_STORAGE="${CCACHE_SECONDARY_STORAGE}" \
+            bash --login -c "
+              export PATH=/tmp/ccache-bin:\${PATH} &&
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a deepep Ascend950
+            "
+
+      # 输出缓存统计
+      - name: Show ccache statistics
+        if: always()
+        run: |
+          echo "===== ccache statistics ====="
+          ccache -s || true
 
       - name: Pack up packages
         run: |
