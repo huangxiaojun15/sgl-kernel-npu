@@ -12,13 +12,16 @@ on:
       - .github/workflows/build_and_release.yml
       - config.ini
       - build.sh
+
 jobs:
   build-and-release:
     defaults:
       run:
         shell: bash
+
     permissions:
       contents: write
+
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +32,7 @@ jobs:
           - arch: x86_64
             runner_arch: X64
             release_label: release-x86
+
           - arch: aarch64
             runner_arch: ARM64
             release_label: release-arm
@@ -38,80 +42,179 @@ jobs:
       - Linux
       - ${{ matrix.runner_arch }}
       - cpu
+
     container:
       image: quay.io/ascend/cann:${{ matrix.cann_version }}-${{ matrix.npu_hardware }}-ubuntu22.04-py3.12
 
+    env:
+      CACHE_SCOPE: ${{ github.event_name == 'release' && 'release' || format('pr-{0}', github.event.pull_request.number) }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 10G
+
     steps:
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           submodules: recursive
 
+      # 2. Restore complete wheel outputs from cache storage
+      - name: Restore complete build outputs
+        id: output-cache
+        uses: runs-on/cache@v4
+        with:
+          path: output/*.whl
+          key: sgl-output-${{ matrix.arch }}-${{ matrix.npu_hardware }}-cann${{ matrix.cann_version }}-${{ env.CACHE_SCOPE }}-${{ hashFiles('.github/workflows/build_and_release.yml', '.gitmodules', 'CMakeLists.txt', 'cmake/**', 'config.ini', 'build.sh', 'setup.py', 'csrc/**', 'python/**', 'contrib/**', 'scripts/**', 'third_party/**') }}
+
+      # 3. Install dependencies
       - name: Install dependency
         run: |
           bash scripts/npu_ci_install_dependency.sh \
             --cann-version "${{ matrix.cann_version }}"
 
+      # 4. Restore ccache from cache storage
+      - name: Restore ccache
+        if: steps.output-cache.outputs.cache-hit != 'true'
+        uses: runs-on/cache@v4
+        with:
+          path: .ccache
+          key: sgl-ccache-${{ matrix.arch }}-${{ matrix.npu_hardware }}-cann${{ matrix.cann_version }}-${{ env.CACHE_SCOPE }}-${{ github.run_id }}
+          restore-keys: |
+            sgl-ccache-${{ matrix.arch }}-${{ matrix.npu_hardware }}-cann${{ matrix.cann_version }}-${{ env.CACHE_SCOPE }}-
+
+      # 5. Configure ccache
+      - name: Configure ccache
+        if: steps.output-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${CCACHE_DIR}"
+          ccache --set-config=cache_dir="${CCACHE_DIR}"
+          ccache --set-config=base_dir="${GITHUB_WORKSPACE}"
+          ccache --set-config=compiler_check=content
+          ccache --set-config=hash_dir=false
+          ccache --set-config=max_size="${CCACHE_MAXSIZE}"
+          ccache --zero-stats
+          ccache --show-config
+
+      # 6. Restore third-party build cache
+      - name: Restore third-party build cache
+        id: third-party-cache
+        if: steps.output-cache.outputs.cache-hit != 'true'
+        uses: runs-on/cache@v4
+        with:
+          path: build/third_party
+          key: sgl-third-party-${{ matrix.arch }}-${{ matrix.npu_hardware }}-cann${{ matrix.cann_version }}-${{ env.CACHE_SCOPE }}-${{ github.run_id }}
+          restore-keys: |
+            sgl-third-party-${{ matrix.arch }}-${{ matrix.npu_hardware }}-cann${{ matrix.cann_version }}-${{ env.CACHE_SCOPE }}-
+
+      # 7. Build SGL-Kernel-NPU for a3
       - name: Build SGL-Kernel-NPU for a3
-        if: matrix.npu_hardware != '950'
+        if: matrix.npu_hardware != '950' && steps.output-cache.outputs.cache-hit != 'true'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
-            python3 setup.py --arch-version 2201 --ops all --artifact wheel
-          "
+          env -i \
+            PATH="${PATH}" \
+            HOME="${HOME}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            bash --login -c "
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
+              python3 setup.py --arch-version 2201 --ops all --artifact wheel
+            "
 
+      # 8. Build SGL-Kernel-NPU for 950
       - name: Build SGL-Kernel-NPU for 950
-        if: matrix.npu_hardware == '950'
+        if: matrix.npu_hardware == '950' && steps.output-cache.outputs.cache-hit != 'true'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
-            python3 setup.py --arch-version 3510 --ops all --artifact wheel
-          "
+          env -i \
+            PATH="${PATH}" \
+            HOME="${HOME}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            bash --login -c "
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
+              python3 setup.py --arch-version 3510 --ops all --artifact wheel
+            "
+
+      # 9. Build Attentions
       - name: Build Attentions
+        if: steps.output-cache.outputs.cache-hit != 'true'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a attentions
-          "
+          env -i \
+            PATH="${PATH}" \
+            HOME="${HOME}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            bash --login -c "
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a attentions
+            "
 
+      # 10. Build Torch-Memory-Saver
       - name: Build Torch-Memory-Saver
+        if: steps.output-cache.outputs.cache-hit != 'true'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a memory-saver
-          "
+          env -i \
+            PATH="${PATH}" \
+            HOME="${HOME}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            bash --login -c "
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a memory-saver
+            "
 
+      # 11. Build DeepEP for a3
       - name: Build DeepEP for a3
-        if: matrix.npu_hardware == 'a3'
+        if: matrix.npu_hardware == 'a3' && steps.output-cache.outputs.cache-hit != 'true'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a deepep
-          "
+          env -i \
+            PATH="${PATH}" \
+            HOME="${HOME}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            bash --login -c "
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a deepep
+            "
 
+      # 12. Build DeepEP for 950
       - name: Build DeepEP for 950
-        if: matrix.npu_hardware == '950'
+        if: matrix.npu_hardware == '950' && steps.output-cache.outputs.cache-hit != 'true'
         run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
-            ./build.sh -a deepep Ascend950
-          "
+          env -i \
+            PATH="${PATH}" \
+            HOME="${HOME}" \
+            CCACHE_DIR="${CCACHE_DIR}" \
+            bash --login -c "
+              export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH} &&
+              ./build.sh -a deepep Ascend950
+            "
 
+      # 13. Show cache statistics
+      - name: Show cache statistics
+        if: always()
+        run: |
+          echo "Output cache hit: ${{ steps.output-cache.outputs.cache-hit }}"
+          echo "Third-party cache hit: ${{ steps.third-party-cache.outputs.cache-hit }}"
+          ccache --show-stats --verbose || true
+          du -sh .ccache build/third_party output 2>/dev/null || true
+          ls -al output || true
+
+      # 14. Pack up packages
       - name: Pack up packages
         run: |
           export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+
           TORCH_VERSION="$(
             python3 -c 'import torch; print(torch.__version__.split("+")[0])'
           )"
+
           PYTHON_VERSION="$(
             python3 -c 'import platform; print(platform.python_version())' |
               awk -F'.' '{print $1$2}'
           )"
+
           PACKAGE_NAME="sgl-kernel-npu-${{ github.event.release.tag_name }}-torch${TORCH_VERSION}-py${PYTHON_VERSION}-cann${{ matrix.cann_version }}-${{ matrix.npu_hardware }}-${{ matrix.arch }}.zip"
+
           cd output/
           zip -v "${PACKAGE_NAME}" ./*.whl
           ls -al
 
+      # 15. Upload Release Artifacts
       - name: Upload Release Artifacts
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
