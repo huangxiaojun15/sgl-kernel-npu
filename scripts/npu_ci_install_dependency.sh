@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${CANN_VERSION}" in
-    "9.2.0")
+    "9.3.0")
         TORCH_VERSION="2.13.0"
         TORCHVISION_VERSION="0.28.0"
         TORCHAUDIO_VERSION="2.11.0"
