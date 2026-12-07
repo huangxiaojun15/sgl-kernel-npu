@@ -1,6 +1,8 @@
 name: Build and Release SGL-Kernel-NPU
 
 on:
+  push:
+    tags: ['ci-yuejiat-tp-*']
   release:
     types:
       - published
@@ -14,6 +16,7 @@ on:
       - build.sh
 jobs:
   build-and-release:
+    if: github.event_name != 'push'
     defaults:
       run:
         shell: bash
@@ -52,21 +55,34 @@ jobs:
           bash scripts/npu_ci_install_dependency.sh \
             --cann-version "${{ matrix.cann_version }}"
 
-      - name: Build SGL-Kernel-NPU for a3
-        if: matrix.npu_hardware != '950'
-        run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
-            python3 setup.py --arch-version 2201 --ops all --artifact wheel
-          "
-
-      - name: Build SGL-Kernel-NPU for 950
-        if: matrix.npu_hardware == '950'
-        run: |
-          env -i PATH="${PATH}" bash --login -c "
-            export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
-            python3 setup.py --arch-version 3510 --ops all --artifact wheel
-          "
+      - name: Build SGL-Kernel-NPU for ${{ matrix.npu_hardware }}
+        env:
+          KERNEL_ARCH: ${{ matrix.npu_hardware == '950' && '3510' || '2201' }}
+        run: &kernel-command |
+          command=(python3 setup.py --arch-version "$KERNEL_ARCH" --ops all --artifact wheel)
+          context=()
+          if [[ "${GITHUB_EVENT_NAME}" == push ]]; then
+            cd "$BENCH_SOURCE"
+            command+=(--jobs "$BENCH_JOBS")
+            case "$BENCH_CASE" in
+              cold-units|cold-all|hot-units|hot-all) command+=(--third-party-workers "$BENCH_WORKERS") ;;
+            esac
+            case "$BENCH_CASE" in
+              cold-all|hot-all) command+=(--overlap-native) ;;
+            esac
+            if [[ -n "${CACHE_OPERATION:-}" ]]; then
+              command=(python3 "$BENCH_PROBE" cache "$CACHE_OPERATION")
+            else
+              command=(python3 "$BENCH_PROBE" build -- "${command[@]}")
+            fi
+            for key in ${!BENCH_@} GITHUB_OUTPUT GITHUB_STEP_SUMMARY RUNNER_NAME GITHUB_SHA; do
+              context+=("$key=${!key}")
+            done
+            context+=(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=$PWD" TORCH_DEVICE_BACKEND_AUTOLOAD=0)
+          fi
+          # Use the same login shell and CANN library paths for the build and the cache fingerprint.
+          env -i PATH="$PATH" "${context[@]}" bash --login -c 'export LD_LIBRARY_PATH="$1"; shift; exec "$@"' \
+            bash "$ASCEND_HOME_PATH/runtime/lib64/stub:$LD_LIBRARY_PATH:$ASCEND_HOME_PATH/$(arch)-linux/devlib" "${command[@]}"
       - name: Build Attentions
         run: |
           env -i PATH="${PATH}" bash --login -c "
@@ -119,3 +135,252 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           files: ./output/*.zip
+
+  experiment:
+    if: github.event_name == 'push' && github.repository == 'huangxiaojun15/sgl-kernel-npu' && github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    outputs:
+      hardware: ${{ steps.plan.outputs.hardware }}
+      arch: ${{ steps.plan.outputs.arch }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+      workers: ${{ steps.plan.outputs.workers }}
+      image: ${{ steps.plan.outputs.image }}
+      mode: ${{ steps.plan.outputs.mode }}
+      cases: ${{ steps.plan.outputs.cases }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ci/yuejiat/third-party-build-cache
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - id: plan
+        env:
+          SITE_CONFIG: ${{ vars.KERNEL_THIRD_PARTY_CI }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 - <<'PY'
+          import json, os, re
+          tag = os.environ["GITHUB_REF_NAME"]
+          match = re.fullmatch(r"ci-yuejiat-tp-(a3|950)-j(16|32)-w([1-4])-(stock|prepared|tune)-[0-9]+", tag)
+          if not match:
+              raise SystemExit("Expected ci-yuejiat-tp-{a3|950}-j{16|32}-wN-{stock|prepared|tune}-NN")
+          hardware, jobs, workers, mode = match.groups()
+          arch, units, digest = {
+              "a3": ("2201", 3, "7733b199a88907ad74de280e1120b12fd5e00b4a410c08d3d55758e4f0a02508"),
+              "950": ("3510", 4, "5c4fa2bb96c678d865eda4e50c8c4310fb013c3452c7a081afcb9c86ed318730"),
+          }[hardware]
+          if int(workers) > units:
+              raise SystemExit("Worker count exceeds selected unit count")
+          image = "quay.io/ascend/cann@sha256:" + digest
+          if mode == "prepared":
+              image = json.loads(os.environ["SITE_CONFIG"] or "{}").get("9.2.0-" + hardware, {}).get("image", "")
+              if not re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", image):
+                  raise SystemExit("No digest-pinned prepared image configured for this target")
+          cases = ["cold-units", "cold-all", "hot", "hot-all"]
+          if mode == "tune":
+              cases.append("hot-units")
+          if jobs == "32" and mode == "stock":
+              cases.append("parent")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for name, value in dict(hardware=hardware, arch=arch, jobs=jobs, workers=workers,
+                                      mode=mode, image=image, cases=json.dumps(cases)).items():
+                  print(f"{name}={value}", file=out)
+          PY
+
+  seed:
+    needs: experiment
+    runs-on: &release-runner [self-hosted, Linux, X64, cpu]
+    permissions: {contents: read}
+    cache-mode: write
+    timeout-minutes: 240
+    container: &release-container
+      image: ${{ needs.experiment.outputs.image }}
+    defaults: &release-defaults
+      run: {shell: bash}
+    outputs:
+      lock: ${{ steps.export.outputs.lock }}
+      key1: ${{ steps.export.outputs.key1 }}
+      key2: ${{ steps.export.outputs.key2 }}
+      key3: ${{ steps.export.outputs.key3 }}
+      key4: ${{ steps.export.outputs.key4 }}
+    steps: &measure-wheel
+      - name: Set up private experiment paths
+        env:
+          HARDWARE: ${{ needs.experiment.outputs.hardware }}
+          ARCH: ${{ needs.experiment.outputs.arch }}
+          JOBS: ${{ needs.experiment.outputs.jobs }}
+          WORKERS: ${{ needs.experiment.outputs.workers }}
+          IMAGE: ${{ needs.experiment.outputs.image }}
+          CASE: ${{ github.job == 'seed' && 'seed' || matrix.case }}
+          LOCK: ${{ needs.seed.outputs.lock }}
+        run: |
+          base=".sgl-yt-tp-$GITHUB_RUN_ID"
+          case_dir="$base/$GITHUB_RUN_ATTEMPT-$CASE"
+          [[ ! -L "$base" && ! -e "$case_dir" && ! -L "$case_dir" && ! -L "$base/cache" ]] || exit 1
+          mkdir -p "$case_dir"
+          effective=1
+          case "$CASE" in cold-units|cold-all|hot-units|hot-all) effective="$WORKERS" ;; esac
+          tools=source
+          if [[ "$CASE" == parent ]]; then tools=tools; fi
+          # An interrupted earlier attempt may have left this run-specific staging directory.
+          rm -rf --one-file-system -- "$base/cache"
+          {
+            echo "BENCH_CASE=$CASE"
+            echo "BENCH_ARCH=$ARCH"
+            echo "KERNEL_ARCH=$ARCH"
+            echo "BENCH_HARDWARE=$HARDWARE"
+            echo "BENCH_JOBS=$JOBS"
+            echo "BENCH_WORKERS=$effective"
+            echo "BENCH_REQUESTED_WORKERS=$WORKERS"
+            echo "BENCH_IMAGE=$IMAGE"
+            echo "BENCH_LOCK=$LOCK"
+            echo "BENCH_STORE=$GITHUB_WORKSPACE/$base/cache"
+            echo "BENCH_SOURCE=$GITHUB_WORKSPACE/$case_dir/source"
+            echo "BENCH_REPORT=$GITHUB_WORKSPACE/$case_dir/build.json"
+            echo "BENCH_PROBE=$GITHUB_WORKSPACE/$case_dir/$tools/.github/scripts/release_probe.py"
+            echo "BENCH_PATH=$case_dir"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+        with:
+          path: ${{ env.BENCH_PATH }}/source
+          ref: ${{ env.BENCH_CASE == 'parent' && '8b6fbafdee7c71f4f0233db0fc0ca8b3220479a8' || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        if: env.BENCH_CASE == 'parent'
+        with:
+          path: ${{ env.BENCH_PATH }}/tools
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Prepare release environment
+        working-directory: ${{ env.BENCH_SOURCE }}
+        env:
+          IMAGE_MODE: ${{ needs.experiment.outputs.mode }}
+          CANN_VERSION: 9.2.0
+          NPU_HARDWARE: ${{ env.BENCH_HARDWARE }}
+          EXPECTED_HOST: x86_64
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: |
+          echo "BENCH_SOURCE_SHA=$(git -c safe.directory="$PWD" rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "BENCH_PROVISION_START=$(date +%s.%N)" >> "$GITHUB_ENV"
+          [[ ! -e build/third_party && ! -e output ]] || exit 1
+          helper="$(dirname "$BENCH_PROBE")/third_party_cache_workflow.py"
+          bash --login -c 'python3 "$1" verify-target' bash "$helper"
+          if [[ "$IMAGE_MODE" == prepared ]]; then
+            bash --login -c 'python3 "$1" prepared' bash "$helper"
+          else
+            bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
+          fi
+          echo "BENCH_START=$(date +%s.%N)" >> "$GITHUB_ENV"
+      - name: Download the artifact lock
+        if: startsWith(env.BENCH_CASE, 'hot')
+        uses: &restore-entry actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        env: &restore-tar {TAR_OPTIONS: --no-same-owner}
+        with:
+          path: &lock-path .sgl-yt-tp-${{ github.run_id }}/cache/artifacts.json
+          key: &lock-entry yt-release-${{ github.run_id }}-lock-${{ steps.export.outputs.lock || needs.seed.outputs.lock }}
+          fail-on-cache-miss: true
+      - name: Download unit 1
+        if: startsWith(env.BENCH_CASE, 'hot')
+        uses: *restore-entry
+        env: *restore-tar
+        with:
+          path: &key1-path .sgl-yt-tp-${{ github.run_id }}/cache/${{ steps.export.outputs.key1 || needs.seed.outputs.key1 }}.zip
+          key: &key1-entry yt-release-${{ github.run_id }}-unit-${{ steps.export.outputs.key1 || needs.seed.outputs.key1 }}
+          fail-on-cache-miss: true
+      - name: Download unit 2
+        if: startsWith(env.BENCH_CASE, 'hot')
+        uses: *restore-entry
+        env: *restore-tar
+        with:
+          path: &key2-path .sgl-yt-tp-${{ github.run_id }}/cache/${{ steps.export.outputs.key2 || needs.seed.outputs.key2 }}.zip
+          key: &key2-entry yt-release-${{ github.run_id }}-unit-${{ steps.export.outputs.key2 || needs.seed.outputs.key2 }}
+          fail-on-cache-miss: true
+      - name: Download unit 3
+        if: startsWith(env.BENCH_CASE, 'hot')
+        uses: *restore-entry
+        env: *restore-tar
+        with:
+          path: &key3-path .sgl-yt-tp-${{ github.run_id }}/cache/${{ steps.export.outputs.key3 || needs.seed.outputs.key3 }}.zip
+          key: &key3-entry yt-release-${{ github.run_id }}-unit-${{ steps.export.outputs.key3 || needs.seed.outputs.key3 }}
+          fail-on-cache-miss: true
+      - name: Download unit 4
+        if: startsWith(env.BENCH_CASE, 'hot') && env.BENCH_HARDWARE == '950'
+        uses: *restore-entry
+        env: *restore-tar
+        with:
+          path: &key4-path .sgl-yt-tp-${{ github.run_id }}/cache/${{ steps.export.outputs.key4 || needs.seed.outputs.key4 }}.zip
+          key: &key4-entry yt-release-${{ github.run_id }}-unit-${{ steps.export.outputs.key4 || needs.seed.outputs.key4 }}
+          fail-on-cache-miss: true
+      - name: Restore the selected third-party units
+        if: startsWith(env.BENCH_CASE, 'hot')
+        env: {CACHE_OPERATION: restore}
+        run: *kernel-command
+      - name: Build kernel wheel
+        run: *kernel-command
+      - name: Export this seed's third-party units
+        id: export
+        if: env.BENCH_CASE == 'seed'
+        env: {CACHE_OPERATION: export}
+        run: *kernel-command
+      - name: Publish unit 1
+        if: env.BENCH_CASE == 'seed'
+        uses: &save-entry actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: *key1-path
+          key: *key1-entry
+      - name: Publish unit 2
+        if: env.BENCH_CASE == 'seed'
+        uses: *save-entry
+        with:
+          path: *key2-path
+          key: *key2-entry
+      - name: Publish unit 3
+        if: env.BENCH_CASE == 'seed'
+        uses: *save-entry
+        with:
+          path: *key3-path
+          key: *key3-entry
+      - name: Publish unit 4
+        if: env.BENCH_CASE == 'seed' && env.BENCH_HARDWARE == '950'
+        uses: *save-entry
+        with:
+          path: *key4-path
+          key: *key4-entry
+      - name: Publish the artifact lock
+        if: env.BENCH_CASE == 'seed'
+        uses: *save-entry
+        with:
+          path: *lock-path
+          key: *lock-entry
+      - name: Upload build measurements
+        if: ${{ !cancelled() && env.BENCH_REPORT != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-${{ env.BENCH_HARDWARE }}-j${{ env.BENCH_JOBS }}-w${{ env.BENCH_WORKERS }}-${{ env.BENCH_CASE }}-${{ github.run_attempt }}
+          path: ${{ env.BENCH_REPORT }}
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Remove experiment job files
+        if: ${{ !cancelled() && env.BENCH_PATH != '' }}
+        run: |
+          rm -rf --one-file-system -- "$GITHUB_WORKSPACE/$BENCH_PATH" "$BENCH_STORE"
+
+  measure:
+    needs: [experiment, seed]
+    if: ${{ !cancelled() && needs.experiment.result == 'success' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        case: ${{ fromJSON(needs.experiment.outputs.cases) }}
+    name: ${{ matrix.case }} / ${{ needs.experiment.outputs.hardware }} / j${{ needs.experiment.outputs.jobs }}
+    runs-on: *release-runner
+    permissions: {contents: read}
+    cache-mode: read
+    timeout-minutes: 240
+    container: *release-container
+    defaults: *release-defaults
+    steps: *measure-wheel
