@@ -148,6 +148,9 @@ jobs:
       image: ${{ steps.plan.outputs.image }}
       mode: ${{ steps.plan.outputs.mode }}
       cases: ${{ steps.plan.outputs.cases }}
+      host: ${{ steps.plan.outputs.host }}
+      runner_arch: ${{ steps.plan.outputs.runner_arch }}
+      probe: ${{ steps.plan.outputs.probe }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -162,10 +165,17 @@ jobs:
           python3 - <<'PY'
           import json, os, re
           tag = os.environ["GITHUB_REF_NAME"]
-          match = re.fullmatch(r"ci-yuejiat-tp-(a3|950)-j(16|32)-w([1-4])-(stock|prepared|tune)-[0-9]+", tag)
+          if re.fullmatch(r"ci-yuejiat-tp-arm64-check-[0-9]+", tag):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print("probe=true", file=out)
+              raise SystemExit
+          match = re.fullmatch(r"ci-yuejiat-tp-(a3|950)-j(16|32)-w([1-4])-(stock|prepared|tune)(-arm64)?-[0-9]+", tag)
           if not match:
-              raise SystemExit("Expected ci-yuejiat-tp-{a3|950}-j{16|32}-wN-{stock|prepared|tune}-NN")
-          hardware, jobs, workers, mode = match.groups()
+              raise SystemExit("Expected ci-yuejiat-tp-{a3|950}-j{16|32}-wN-{stock|prepared|tune}[-arm64]-NN")
+          hardware, jobs, workers, mode, arm64 = match.groups()
+          host, runner_arch = ("aarch64", "ARM64") if arm64 else ("x86_64", "X64")
+          if arm64 and mode == "prepared":
+              raise SystemExit("The ARM64 experiment uses the stock Release image")
           arch, units, digest = {
               "a3": ("2201", 3, "7733b199a88907ad74de280e1120b12fd5e00b4a410c08d3d55758e4f0a02508"),
               "950": ("3510", 4, "5c4fa2bb96c678d865eda4e50c8c4310fb013c3452c7a081afcb9c86ed318730"),
@@ -180,17 +190,31 @@ jobs:
           cases = ["cold-units", "cold-all", "hot", "hot-all"]
           if mode == "tune":
               cases.append("hot-units")
-          if jobs == "32" and mode == "stock":
+          if jobs == "32" and mode == "stock" and not arm64:
               cases.append("parent")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               for name, value in dict(hardware=hardware, arch=arch, jobs=jobs, workers=workers,
-                                      mode=mode, image=image, cases=json.dumps(cases)).items():
+                                      mode=mode, image=image, cases=json.dumps(cases),
+                                      host=host, runner_arch=runner_arch, probe="false").items():
                   print(f"{name}={value}", file=out)
           PY
 
+  arm64-runner-check:
+    needs: experiment
+    if: needs.experiment.outputs.probe == 'true'
+    runs-on: [self-hosted, Linux, ARM64, cpu]
+    permissions: {contents: read}
+    steps:
+      - name: Verify ARM64 runner
+        shell: bash
+        run: |
+          uname -m
+          test "$(uname -m)" = aarch64
+
   seed:
     needs: experiment
-    runs-on: &release-runner [self-hosted, Linux, X64, cpu]
+    if: needs.experiment.outputs.probe == 'false'
+    runs-on: &release-runner [self-hosted, Linux, "${{ needs.experiment.outputs.runner_arch }}", cpu]
     permissions: {contents: read}
     cache-mode: write
     timeout-minutes: 240
@@ -260,7 +284,7 @@ jobs:
           IMAGE_MODE: ${{ needs.experiment.outputs.mode }}
           CANN_VERSION: 9.2.0
           NPU_HARDWARE: ${{ env.BENCH_HARDWARE }}
-          EXPECTED_HOST: x86_64
+          EXPECTED_HOST: ${{ needs.experiment.outputs.host }}
           TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
         run: |
           echo "BENCH_SOURCE_SHA=$(git -c safe.directory="$PWD" rev-parse HEAD)" >> "$GITHUB_ENV"
@@ -370,7 +394,7 @@ jobs:
 
   measure:
     needs: [experiment, seed]
-    if: ${{ !cancelled() && needs.experiment.result == 'success' }}
+    if: ${{ !cancelled() && needs.experiment.result == 'success' && needs.experiment.outputs.probe == 'false' }}
     strategy:
       fail-fast: false
       max-parallel: 1
