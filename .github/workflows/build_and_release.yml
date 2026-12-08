@@ -12,6 +12,7 @@ on:
       - .github/workflows/build_and_release.yml
       - config.ini
       - build.sh
+
 jobs:
   build-and-release-kernel:
     defaults:
@@ -28,10 +29,8 @@ jobs:
         include:
           - arch: x86_64
             runner_arch: X64
-            release_label: release-x86
           - arch: aarch64
             runner_arch: ARM64
-            release_label: release-arm
 
     runs-on:
       - self-hosted
@@ -67,10 +66,13 @@ jobs:
             export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}:${ASCEND_HOME_PATH}/\$(arch)-linux/devlib &&
             python3 setup.py --arch-version 3510 --ops all --artifact wheel
           "
-          
+
       - name: Pack up packages
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || format('pr-{0}', github.event.pull_request.number) }}
         run: |
           export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+
           TORCH_VERSION="$(
             python3 -c 'import torch; print(torch.__version__.split("+")[0])'
           )"
@@ -78,7 +80,12 @@ jobs:
             python3 -c 'import platform; print(platform.python_version())' |
               awk -F'.' '{print $1$2}'
           )"
-          PACKAGE_NAME="sgl-kernel-npu-${{ github.event.release.tag_name }}-torch${TORCH_VERSION}-py${PYTHON_VERSION}-cann${{ matrix.cann_version }}-${{ matrix.npu_hardware }}-${{ matrix.arch }}.zip"
+
+          # Git tag 允许包含 /，替换后可以作为安全的文件名。
+          SAFE_RELEASE_TAG="${RELEASE_TAG//\//-}"
+
+          PACKAGE_NAME="sgl-kernel-npu-${SAFE_RELEASE_TAG}-torch${TORCH_VERSION}-py${PYTHON_VERSION}-cann${{ matrix.cann_version }}-${{ matrix.npu_hardware }}-${{ matrix.arch }}.zip"
+
           cd output/
           zip -v "${PACKAGE_NAME}" ./*.whl
           ls -al
@@ -90,6 +97,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           files: ./output/*.zip
+          overwrite_files: false
+          fail_on_unmatched_files: true
+
   build-and-release-other-packages:
     defaults:
       run:
@@ -105,10 +115,9 @@ jobs:
         include:
           - arch: x86_64
             runner_arch: X64
-            release_label: release-x86
           - arch: aarch64
             runner_arch: ARM64
-            release_label: release-arm
+
     runs-on:
       - self-hosted
       - Linux
@@ -127,6 +136,7 @@ jobs:
         run: |
           bash scripts/npu_ci_install_dependency.sh \
             --cann-version "${{ matrix.cann_version }}"
+
       - name: Build Attentions
         run: |
           env -i PATH="${PATH}" bash --login -c "
@@ -158,8 +168,11 @@ jobs:
           "
 
       - name: Pack up packages
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || format('pr-{0}', github.event.pull_request.number) }}
         run: |
           export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+
           TORCH_VERSION="$(
             python3 -c 'import torch; print(torch.__version__.split("+")[0])'
           )"
@@ -167,7 +180,12 @@ jobs:
             python3 -c 'import platform; print(platform.python_version())' |
               awk -F'.' '{print $1$2}'
           )"
-          PACKAGE_NAME="sgl-kernel-npu-${{ github.event.release.tag_name }}-torch${TORCH_VERSION}-py${PYTHON_VERSION}-cann${{ matrix.cann_version }}-${{ matrix.npu_hardware }}-${{ matrix.arch }}.zip"
+
+          # Git tag 允许包含 /，替换后可以作为安全的文件名。
+          SAFE_RELEASE_TAG="${RELEASE_TAG//\//-}"
+
+          PACKAGE_NAME="attentions-torch-memory-saver-deepep-${SAFE_RELEASE_TAG}-torch${TORCH_VERSION}-py${PYTHON_VERSION}-cann${{ matrix.cann_version }}-${{ matrix.npu_hardware }}-${{ matrix.arch }}.zip"
+
           cd output/
           zip -v "${PACKAGE_NAME}" ./*.whl
           ls -al
@@ -179,3 +197,5 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           files: ./output/*.zip
+          overwrite_files: false
+          fail_on_unmatched_files: true
