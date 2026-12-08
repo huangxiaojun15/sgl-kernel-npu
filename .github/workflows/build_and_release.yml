@@ -68,7 +68,7 @@ jobs:
               cold-units|cold-all|hot-units|hot-all) command+=(--third-party-workers "$BENCH_WORKERS") ;;
             esac
             case "$BENCH_CASE" in
-              cold-all|hot-all) command+=(--overlap-native) ;;
+              cold-overlap|cold-all|hot-all) command+=(--overlap-native) ;;
             esac
             if [[ -n "${CACHE_OPERATION:-}" ]]; then
               command=(python3 "$BENCH_PROBE" cache "$CACHE_OPERATION")
@@ -169,9 +169,9 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   print("probe=true", file=out)
               raise SystemExit
-          match = re.fullmatch(r"ci-yuejiat-tp-(a3|950)-j(16|32)-w([1-4])-(stock|prepared|tune)(-arm64)?-[0-9]+", tag)
+          match = re.fullmatch(r"ci-yuejiat-tp-(a3|950)-j(16|32)-w([1-4])-(stock|prepared|tune|overlap)(-arm64)?-[0-9]+", tag)
           if not match:
-              raise SystemExit("Expected ci-yuejiat-tp-{a3|950}-j{16|32}-wN-{stock|prepared|tune}[-arm64]-NN")
+              raise SystemExit("Expected ci-yuejiat-tp-{a3|950}-j{16|32}-wN-{stock|prepared|tune|overlap}[-arm64]-NN")
           hardware, jobs, workers, mode, arm64 = match.groups()
           host, runner_arch = ("aarch64", "ARM64") if arm64 else ("x86_64", "X64")
           if arm64 and mode == "prepared":
@@ -187,7 +187,7 @@ jobs:
               image = json.loads(os.environ["SITE_CONFIG"] or "{}").get("9.2.0-" + hardware, {}).get("image", "")
               if not re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", image):
                   raise SystemExit("No digest-pinned prepared image configured for this target")
-          cases = ["cold-units", "cold-all", "hot", "hot-all"]
+          cases = ["cold-overlap"] if mode == "overlap" else ["cold-units", "cold-all", "hot", "hot-all"]
           if mode == "tune":
               cases.append("hot-units")
           if jobs == "32" and mode == "stock" and not arm64:
@@ -213,7 +213,7 @@ jobs:
 
   seed:
     needs: experiment
-    if: needs.experiment.outputs.probe == 'false'
+    if: needs.experiment.outputs.probe == 'false' && needs.experiment.outputs.mode != 'overlap'
     runs-on: &release-runner [self-hosted, Linux, "${{ needs.experiment.outputs.runner_arch }}", cpu]
     permissions: {contents: read}
     cache-mode: write
