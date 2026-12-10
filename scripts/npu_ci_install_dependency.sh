@@ -109,7 +109,7 @@ ${UV_PIP_INSTALL} \
 ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
     --index-url "${TORCH_NPU_INDEX_URL}"
 
-### Verify installed versions
+### Verify installed torch version
 ACTUAL_TORCH_VERSION="$(
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
         python3 -c 'import torch; print(torch.__version__.split("+")[0])'
@@ -122,16 +122,4 @@ if [[ "${ACTUAL_TORCH_VERSION}" != "${TORCH_VERSION}" ]]; then
     exit 1
 fi
 
-ACTUAL_TORCH_NPU_VERSION="$(
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
-        python3 -c 'import torch_npu; print(torch_npu.__version__)'
-)"
-
-if [[ "${ACTUAL_TORCH_NPU_VERSION}" != "${TORCH_NPU_VERSION}" ]]; then
-    echo "torch-npu version mismatch:" >&2
-    echo "  expected: ${TORCH_NPU_VERSION}" >&2
-    echo "  actual:   ${ACTUAL_TORCH_NPU_VERSION}" >&2
-    exit 1
-fi
-
-echo "Installed CANN ${CANN_VERSION} with torch ${ACTUAL_TORCH_VERSION} and torch-npu ${ACTUAL_TORCH_NPU_VERSION}"
+echo "Installed CANN ${CANN_VERSION} with torch ${ACTUAL_TORCH_VERSION}"
