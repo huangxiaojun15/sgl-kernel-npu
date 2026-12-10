@@ -51,7 +51,7 @@ add_library(PTAExtensionOPS SHARED
     ./plugin/sparse_block_estimate.cpp
     ./plugin/layernorm.cpp)
 
-target_compile_features(PTAExtensionOPS PRIVATE cxx_std_17)
+target_compile_features(PTAExtensionOPS PRIVATE cxx_std_20)
 if(DEFINED ENV{USER_ABI_VERSION})
     string(STRIP "$ENV{USER_ABI_VERSION}" ABI)
     if(NOT (ABI STREQUAL "0" OR ABI STREQUAL "1"))
