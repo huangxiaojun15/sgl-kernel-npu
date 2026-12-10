@@ -6,13 +6,15 @@ export DEBIAN_FRONTEND="noninteractive"
 export PIP_INSTALL="python3 -m pip install --no-cache-dir"
 export UV_PIP_INSTALL="uv pip install"
 
-
 ### Dependency Versions
-# Torch、torchvision 和 torchaudio 根据 CANN 版本自动选择
 CANN_VERSION=""
 TORCH_VERSION=""
 TORCHVISION_VERSION=""
 TORCHAUDIO_VERSION=""
+TORCH_NPU_VERSION=""
+
+# Ascend PyPI 源
+TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -22,7 +24,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "Unknown option: $1"
-            echo "Usage: $0 --cann-version <9.1.0|9.2.0>"
+            echo "Usage: $0 --cann-version <9.2.0|9.3.0>"
             exit 1
             ;;
     esac
@@ -33,17 +35,17 @@ case "${CANN_VERSION}" in
         TORCH_VERSION="2.13.0"
         TORCHVISION_VERSION="0.28.0"
         TORCHAUDIO_VERSION="2.11.0"
-        TORCH_NPU_URL="https://gitcode.com/Ascend/pytorch/releases/download/v26.2.0-pytorch2.13.0/torch_npu-2.13.0-cp312-cp312-manylinux_2_28_${ARCHITECT}.whl"
+        TORCH_NPU_VERSION="2.13.0"
         ;;
-    "9.1.0")
-        TORCH_VERSION="2.10.0"
-        TORCHVISION_VERSION="0.25.0"
-        TORCHAUDIO_VERSION="2.10.0"
-        TORCH_NPU_URL="https://gitcode.com/Ascend/pytorch/releases/download/v26.1.0-pytorch2.10.0/torch_npu-2.10.0.post4-cp312-cp312-manylinux_2_28_${ARCHITECT}.whl"
+    "9.3.0")
+        TORCH_VERSION="2.14.0"
+        TORCHVISION_VERSION="0.29.0"
+        TORCHAUDIO_VERSION="2.11.1"
+        TORCH_NPU_VERSION="2.14.0"
         ;;
     *)
         echo "Unsupported CANN version: ${CANN_VERSION}"
-        echo "Supported versions: 9.1.0, 9.2.0"
+        echo "Supported versions: 9.2.0, 9.3.0"
         exit 1
         ;;
 esac
@@ -93,7 +95,6 @@ ${UV_PIP_INSTALL} \
     attrs \
     psutil
 
-
 ### Install PyTorch
 ## torch
 ${UV_PIP_INSTALL} \
@@ -104,9 +105,9 @@ ${UV_PIP_INSTALL} \
     --extra-index-url "${PYPI_CACHE_URL:-https://pypi.org/simple/}"
 
 ## torch_npu
-# GitCode 不支持通过 uv 下载
-${PIP_INSTALL} "${TORCH_NPU_URL}"
-
+# 从 Ascend PyPI 自动选择与 Python 版本和当前架构匹配的 wheel。
+${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+    --index-url "${TORCH_NPU_INDEX_URL}"
 
 ### Verify installed torch version
 ACTUAL_TORCH_VERSION="$(
