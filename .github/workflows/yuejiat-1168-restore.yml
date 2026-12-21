@@ -1,0 +1,94 @@
+name: "Kernel 1168 • verify previous 950 cache"
+
+on:
+  push:
+    branches: [ci/yuejiat/third-party-build-cache]
+    paths: ['.github/workflows/yuejiat-1168-restore.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'huangxiaojun15/sgl-kernel-npu' && github.actor == 'yuejiat0416' && !github.event.deleted && !github.event.forced
+    name: Verify existing 950 cache / ${{ matrix.cann }}
+    runs-on: [self-hosted, Linux, X64, cpu]
+    cache-mode: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - cann: '9.2.0'
+            digest: 'sha256:5c4fa2bb96c678d865eda4e50c8c4310fb013c3452c7a081afcb9c86ed318730'
+            lock: 'sha256:cf3a819aa78dd3e4c0891add956ce46009b488b5ee4c07584e8ad0ab1f4e9137'
+          - cann: '9.3.0'
+            digest: 'sha256:659c435e0a3765d875f52f0ebbc4878a1b67fcb1d84c99d62a39a2cd257d180c'
+            lock: 'sha256:1db0e59ce99348d6e61783b8cc3e07986a922fb375bd197c13b6b0741f522de3'
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann@${{ matrix.digest }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANN_VERSION: ${{ matrix.cann }}
+      NPU_HARDWARE: '950'
+      ARCH_VERSION: '3510'
+      EXPECTED_HOST: x86_64
+      CACHE_PROFILE: release
+      BUILD_JOBS: '32'
+      # Match the benchmark namespace, never an approved production image.
+      PINNED_IMAGE: experiment-50717768044-1-x86_64-${{ matrix.cann }}-950
+      APPROVED_LOCK: ${{ matrix.lock }}
+    steps:
+      - name: Check out a different kernel commit with the same recipes
+        uses: actions/checkout@v6
+        with:
+          repository: sgl-project/sgl-kernel-npu
+          ref: b443155a827c1a86847deeece99fce15087120e5
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: c4ff8d34727acee3e480e613ba8677d607d13c6e
+          path: harness
+          sparse-checkout: .github/benchmark1168
+          persist-credentials: false
+      - name: Apply the original candidate in a fresh workspace
+        run: |
+          patch=harness/.github/benchmark1168/candidate.patch
+          echo "8a41cc1928353ff27134f9ec14dc0a0eb8b22ff959465945a93c58a26372b183  $patch" | sha256sum --check -
+          git -c safe.directory="$PWD" apply "$patch"
+          test ! -e build/third_party
+          test ! -e .third-party-ci
+      - name: Install Release dependencies independently and measure the resulting environment
+        id: envcheck
+        run: |
+          bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
+          helper=.github/scripts/third_party_cache_workflow.py
+          python3 "$helper" verify-target
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 "$helper" environment
+      - name: Restore only from benchmark 50717768044
+        uses: ./.github/actions/restore-third-party
+        env:
+          BUILD_ENV_ID: ${{ steps.envcheck.outputs.id }}
+      - name: Exercise the setup.py cache reader without allowing a cold build
+        env:
+          BUILD_ENV_ID: ${{ steps.envcheck.outputs.id }}
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/restore-950-$CANN_VERSION.log"
+          bash .github/scripts/release_kernel.sh python3 - <<'PY' | tee "$log"
+          import sys
+          from unittest.mock import patch
+          sys.path.insert(0, "python/sgl_kernel_npu")
+          from build_tools import third_party as tp
+          plan = tp.resolve_plan(tp.detect_cann_version(), "3510", 32)
+          if len(plan) != 4:
+              raise SystemExit("Expected exactly four 950 units")
+          def reject(item, root):
+              raise SystemExit("Cache miss, cold build disabled: " + item["name"])
+          with patch.object(tp, "_build_dependency", reject):
+              tp.build_dependencies(plan)
+          PY
+          python3 .github/scripts/third_party_cache_workflow.py check-hits "$log"
