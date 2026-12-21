@@ -1,0 +1,186 @@
+name: "Kernel 1168 • 950 incremental cache check"
+
+on:
+  push:
+    branches: [ci/yuejiat/third-party-build-cache]
+    paths: ['.github/workflows/yuejiat-1168-incremental.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CANN_VERSION: '9.2.0'
+  NPU_HARDWARE: '950'
+  ARCH_VERSION: '3510'
+  EXPECTED_HOST: x86_64
+  CACHE_PROFILE: release
+  HELPER: .github/scripts/third_party_cache_workflow.py
+
+jobs:
+  seed:
+    if: github.repository == 'huangxiaojun15/sgl-kernel-npu' && github.actor == 'yuejiat0416' && !github.event.deleted && !github.event.forced
+    name: Seed all four at -j32 and withhold only the DSV4 archive
+    runs-on: &runner [self-hosted, Linux, X64, cpu]
+    cache-mode: write
+    timeout-minutes: 360
+    container: &target
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann@sha256:5c4fa2bb96c678d865eda4e50c8c4310fb013c3452c7a081afcb9c86ed318730
+    env:
+      BUILD_JOBS: '32'
+      PINNED_IMAGE: experiment-incremental-${{ github.run_id }}-${{ github.run_attempt }}-x86_64-9.2.0-950
+    outputs:
+      lock: ${{ steps.pack.outputs.lock }}
+      namespace: ${{ steps.pack.outputs.namespace }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+        with:
+          repository: sgl-project/sgl-kernel-npu
+          ref: b443155a827c1a86847deeece99fce15087120e5
+          persist-credentials: false
+      - &harness
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          sparse-checkout: .github/benchmark1168
+          persist-credentials: false
+      - &prepare
+        name: Verify candidate and install dependencies independently
+        id: identity
+        run: |
+          patch=harness/.github/benchmark1168/inc.patch
+          echo "f7b5c90583015b4ee3c8994d18ba1bb7f18b82e273eba0510ff73ab0a52328f2  $patch" | sha256sum --check -
+          git -c safe.directory="$PWD" apply "$patch"
+          test ! -e build/third_party && test ! -L build/third_party || exit 1
+          test ! -e .third-party-ci && test ! -L .third-party-ci || exit 1
+          test -n "$PINNED_IMAGE"
+          bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
+          python3 "$HELPER" verify-target
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 "$HELPER" environment
+      - name: Compile the full third-party plan without building native operators
+        run: |
+          bash .github/scripts/release_kernel.sh python3 "$HELPER" build-missing \
+            "$CANN_VERSION" "$ARCH_VERSION" "$BUILD_JOBS" sgl_cann_recipes_infer \
+            sgl_ops_transformer sgl_ops_transformer_experimental sgl_ops_transformer_dsv4
+      - name: Verify the full lock and the position of DSV4
+        id: pack
+        env:
+          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+        run: |
+          mkdir -p .third-party-ci/bundles
+          python3 "$HELPER" seed
+          python3 - <<'PY'
+          import json
+          with open(".third-party-ci/artifacts.json") as f:
+              names = [unit["name"] for unit in json.load(f)["units"]]
+          if len(names) != 4 or names[-1] != "sgl_ops_transformer_dsv4":
+              raise SystemExit(f"Unexpected plan: {names}")
+          PY
+          echo "namespace=$PINNED_IMAGE" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.pack.outputs.key1 }}
+          path: .third-party-ci/bundles/${{ steps.pack.outputs.key1 }}.zip
+      - uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.pack.outputs.key2 }}
+          path: .third-party-ci/bundles/${{ steps.pack.outputs.key2 }}.zip
+      - uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.pack.outputs.key3 }}
+          path: .third-party-ci/bundles/${{ steps.pack.outputs.key3 }}.zip
+      - uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-lock-v1-${{ steps.pack.outputs.lock }}
+          path: .third-party-ci/artifacts.json
+
+  refresh:
+    needs: seed
+    name: Require three hits at -j16 and rebuild only DSV4
+    runs-on: *runner
+    cache-mode: write
+    timeout-minutes: 180
+    container: *target
+    env:
+      BUILD_JOBS: '16'
+      PINNED_IMAGE: ${{ needs.seed.outputs.namespace }}
+      APPROVED_LOCK: ${{ needs.seed.outputs.lock }}
+    outputs:
+      lock: ${{ steps.pack.outputs.lock }}
+    steps:
+      - *checkout
+      - *harness
+      - *prepare
+      - &restore
+        uses: ./.github/actions/restore-third-party
+        env:
+          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+      - name: Fail before any compilation unless exactly DSV4 is missing
+        id: pack
+        env:
+          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, ".github/scripts")
+          from third_party_cache_workflow import verified_units
+          reused, missing, _ = verified_units(allow_missing=True)
+          if len(reused) != 3 or missing != ["sgl_ops_transformer_dsv4"]:
+              raise SystemExit(f"Unexpected restored units: {list(reused)}, missing: {missing}")
+          PY
+          set -o pipefail
+          log="$RUNNER_TEMP/refresh-950.log"
+          python3 "$HELPER" refresh | tee "$log"
+          test "$(grep '^Third-party cache miss:' "$log")" = 'Third-party cache miss: sgl_ops_transformer_dsv4'
+      - if: steps.pack.outputs.key1 == '' || steps.pack.outputs.key2 != '' || steps.pack.outputs.key3 != '' || steps.pack.outputs.key4 != '' || steps.pack.outputs.lock == ''
+        run: exit 1
+      - uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.pack.outputs.key1 }}
+          path: .third-party-ci/bundles/${{ steps.pack.outputs.key1 }}.zip
+      - if: steps.pack.outputs.lock != needs.seed.outputs.lock
+        uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-lock-v1-${{ steps.pack.outputs.lock }}
+          path: .third-party-ci/artifacts.json
+
+  verify:
+    needs: [seed, refresh]
+    name: Require four hits at -j32 with compilation disabled
+    runs-on: *runner
+    cache-mode: read
+    timeout-minutes: 45
+    container: *target
+    env:
+      BUILD_JOBS: '32'
+      PINNED_IMAGE: ${{ needs.seed.outputs.namespace }}
+      APPROVED_LOCK: ${{ needs.refresh.outputs.lock }}
+    steps:
+      - *checkout
+      - *harness
+      - *prepare
+      - *restore
+      - name: Read all four units through the setup.py reader
+        env:
+          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+        run: |
+          python3 "$HELPER" verify-restored
+          set -o pipefail
+          log="$RUNNER_TEMP/read-950.log"
+          bash .github/scripts/release_kernel.sh python3 - <<'PY' | tee "$log"
+          import sys
+          from unittest.mock import patch
+          sys.path.insert(0, "python/sgl_kernel_npu")
+          from build_tools import third_party as tp
+          plan = tp.resolve_plan(tp.detect_cann_version(), "3510", 32)
+          if len(plan) != 4:
+              raise SystemExit("Expected exactly four units")
+          with patch.object(tp, "_build_dependency", side_effect=RuntimeError("Cold build disabled")):
+              tp.build_dependencies(plan)
+          PY
+          python3 "$HELPER" check-hits "$log"
