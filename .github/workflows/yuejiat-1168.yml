@@ -1,0 +1,175 @@
+name: "Kernel 1168 • isolated Release benchmark"
+
+on:
+  push:
+    branches: [ci/yuejiat/third-party-build-cache]
+    paths: ['.github/workflows/yuejiat-1168.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'huangxiaojun15/sgl-kernel-npu' && github.actor == 'yuejiat0416' && !github.event.deleted && !github.event.forced
+    name: ${{ matrix.arch }} / ${{ matrix.cann_version }} / ${{ matrix.npu_hardware }}
+    runs-on: [self-hosted, Linux, '${{ matrix.runner_arch }}', cpu]
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        arch: [x86_64, aarch64]
+        cann_version: ['9.2.0', '9.3.0']
+        npu_hardware: ['950', a3]
+        include:
+          - arch: x86_64
+            runner_arch: X64
+          - arch: aarch64
+            runner_arch: ARM64
+          - cann_version: '9.2.0'
+            image_version: '9.2.0'
+          - cann_version: '9.3.0'
+            image_version: '9.3.0.P250'
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:${{ matrix.image_version }}-${{ matrix.npu_hardware }}-ubuntu22.04-py3.12
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANN_VERSION: ${{ matrix.cann_version }}
+      NPU_HARDWARE: ${{ matrix.npu_hardware }}
+      EXPECTED_HOST: ${{ matrix.arch }}
+      BUILD_JOBS: '32'
+      ARCH_VERSION: ${{ matrix.npu_hardware == '950' && '3510' || '2201' }}
+      CACHE_PROFILE: release
+      # Namespace the benchmark by run. Never publish this lock as a production seed.
+      PINNED_IMAGE: experiment-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}-${{ matrix.cann_version }}-${{ matrix.npu_hardware }}
+    steps:
+      - name: Fresh checkout for warm measurement
+        uses: actions/checkout@v6
+        with:
+          repository: sgl-project/sgl-kernel-npu
+          ref: e8c6c3716576e2e195cc66f5b344ec887d6ff641
+          submodules: recursive
+          persist-credentials: false
+      - name: Independent checkout for cold measurement
+        uses: actions/checkout@v6
+        with:
+          repository: sgl-project/sgl-kernel-npu
+          ref: e8c6c3716576e2e195cc66f5b344ec887d6ff641
+          path: producer
+          submodules: recursive
+          persist-credentials: false
+      - name: Read the reviewed patch and timer from this branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          sparse-checkout: .github/benchmark1168
+          persist-credentials: false
+      - name: Verify and apply identical candidates
+        run: |
+          patch="$GITHUB_WORKSPACE/harness/.github/benchmark1168/candidate.patch"
+          echo "8a41cc1928353ff27134f9ec14dc0a0eb8b22ff959465945a93c58a26372b183  $patch" | sha256sum --check -
+          for repo in . producer; do
+            git -c safe.directory="$(cd "$repo" && pwd)" -C "$repo" apply --check "$patch"
+            git -c safe.directory="$(cd "$repo" && pwd)" -C "$repo" apply "$patch"
+            test ! -e "$repo/build/third_party"
+          done
+          test ! -e .third-party-ci
+          mkdir -p .third-party-ci/bundles
+      - name: Install Release dependencies once for both clean workspaces
+        run: |
+          bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
+          python3 .github/scripts/third_party_cache_workflow.py verify-target
+      - name: Measure the installed environment
+        id: identity
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: python3 .github/scripts/third_party_cache_workflow.py environment
+      - name: Cold kernel wheel
+        working-directory: producer
+        run: |
+          python3 "$GITHUB_WORKSPACE/harness/.github/benchmark1168/measure1168.py" cold -- \
+            bash .github/scripts/release_kernel.sh python3 setup.py \
+            --arch-version "$ARCH_VERSION" --ops all --artifact wheel \
+            --jobs "$BUILD_JOBS" --third-party-workers 2 --overlap-native
+      - name: Export the cold units for this measurement only
+        id: seed
+        working-directory: producer
+        env:
+          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+        run: |
+          python3 .github/scripts/third_party_cache_workflow.py seed
+          wc -c "$GITHUB_WORKSPACE"/.third-party-ci/bundles/*.zip
+      - name: Save benchmark unit 1
+        if: steps.seed.outputs.key1 != ''
+        uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.seed.outputs.key1 }}
+          path: .third-party-ci/bundles/${{ steps.seed.outputs.key1 }}.zip
+      - name: Save benchmark unit 2
+        if: steps.seed.outputs.key2 != ''
+        uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.seed.outputs.key2 }}
+          path: .third-party-ci/bundles/${{ steps.seed.outputs.key2 }}.zip
+      - name: Save benchmark unit 3
+        if: steps.seed.outputs.key3 != ''
+        uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.seed.outputs.key3 }}
+          path: .third-party-ci/bundles/${{ steps.seed.outputs.key3 }}.zip
+      - name: Save benchmark unit 4
+        if: steps.seed.outputs.key4 != ''
+        uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-bundle-v2-${{ steps.seed.outputs.key4 }}
+          path: .third-party-ci/bundles/${{ steps.seed.outputs.key4 }}.zip
+      - name: Save benchmark lock
+        uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-lock-v1-${{ steps.seed.outputs.lock }}
+          path: .third-party-ci/artifacts.json
+      - name: Recompute the consumer identity
+        id: consumer
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: |
+          test ! -e build/third_party
+          python3 .github/scripts/third_party_cache_workflow.py environment
+      - name: Download and restore into the clean checkout
+        uses: ./.github/actions/restore-third-party
+        env:
+          BUILD_ENV_ID: ${{ steps.consumer.outputs.id }}
+          APPROVED_LOCK: ${{ steps.seed.outputs.lock }}
+      - name: Warm kernel wheel
+        run: |
+          python3 "$GITHUB_WORKSPACE/harness/.github/benchmark1168/measure1168.py" warm -- \
+            bash .github/scripts/release_kernel.sh python3 setup.py \
+            --arch-version "$ARCH_VERSION" --ops all --artifact wheel \
+            --jobs "$BUILD_JOBS" --third-party-workers 2 --overlap-native
+      - name: Compare third-party delivery bytes
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib, zipfile
+
+          def files(base):
+              wheel, = pathlib.Path(base).glob("output/sgl_kernel_npu-*.whl")
+              with zipfile.ZipFile(wheel) as archive:
+                  root = "sgl_kernel_npu/"
+                  units = json.loads(archive.read(root + "_build_manifest.json"))["third_party"]
+                  prefixes = (root + "_third_party/",) + tuple(
+                      root + "_cann/vendors/" + u["vendor_directory"] + "/" for u in units
+                  )
+                  result = {n: hashlib.sha256(archive.read(n)).hexdigest()
+                            for n in archive.namelist() if n.startswith(prefixes) and not n.endswith("/")}
+                  if not all(any(n.startswith(p) for n in result) for p in prefixes):
+                      raise SystemExit("Incomplete delivery")
+                  return result
+
+          cold, warm = files("producer"), files(".")
+          if cold != warm:
+              raise SystemExit("Third-party payload mismatch")
+          print("Verified identical third-party delivery files:", len(cold))
+          PY
