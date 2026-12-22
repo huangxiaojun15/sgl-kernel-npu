@@ -15,7 +15,7 @@ defaults:
     shell: bash
 
 env:
-  PHASE: produce
+  PHASE: consume
   CANN_VERSION: '9.2.0'
   NPU_HARDWARE: '950'
   ARCH_VERSION: '3510'
