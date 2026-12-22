@@ -1,0 +1,2721 @@
+diff --git a/.github/actions/restore-third-party/action.yml b/.github/actions/restore-third-party/action.yml
+index 72c7baff..092e84ff 100644
+--- a/.github/actions/restore-third-party/action.yml
++++ b/.github/actions/restore-third-party/action.yml
+@@ -1,34 +1,65 @@
+-name: Restore approved third-party units
+-description: Verify the lock before downloading compatible bundles into a clean checkout.
++name: Restore verified third-party units
++description: Use the last verified main manifest or an exact candidate for a read-back check.
++inputs:
++  candidate:
++    description: Digest from this run's producer, only for the independent verification job
++    required: false
++    default: ''
++outputs:
++  lock:
++    description: Digest of the manifest selected for this build
++    value: ${{ steps.plan.outputs.lock }}
++  environment:
++    description: Fingerprint of the installed build dependencies
++    value: ${{ steps.identity.outputs.id }}
+ runs:
+   using: composite
+   steps:
+-    - name: Start with a fresh transfer directory
++    - name: Identify the installed build environment
++      id: identity
+       shell: bash
+       run: |
+-        rm -rf --one-file-system .third-party-ci
++        test ! -e .third-party-ci && test ! -L .third-party-ci || exit 1
+         mkdir -p .third-party-ci/bundles
+-    - name: Restore the approved lock
+-      if: env.APPROVED_LOCK != '' && env.BUILD_ENV_ID != ''
+-      continue-on-error: true
+-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
++        python3 .github/scripts/third_party_cache_workflow.py environment
++    - name: Locate the latest verified manifest
++      if: inputs.candidate == ''
++      id: previous
++      shell: bash
+       env:
+-        TAR_OPTIONS: --no-same-owner
++        TARGET: ${{ env.CANN_VERSION }}-${{ env.NPU_HARDWARE }}-${{ env.EXPECTED_HOST }}
++        GITHUB_TOKEN: ${{ github.token }}
++      run: python3 .github/scripts/third_party_activation.py
++    - name: Download the verified manifest
++      if: steps.previous.outputs.artifact_id != ''
++      uses: actions/download-artifact@v4
++      with:
++        github-token: ${{ github.token }}
++        run-id: ${{ steps.previous.outputs.run_id }}
++        artifact-ids: ${{ steps.previous.outputs.artifact_id }}
++        merge-multiple: true
++        path: .third-party-ci
++    - name: Read back the candidate manifest
++      if: inputs.candidate != ''
++      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+       with:
+         path: .third-party-ci/artifacts.json
+-        key: sgl-ci-tp-lock-v1-${{ env.APPROVED_LOCK }}
+-    - name: Select eligible unit keys
++        key: sgl-ci-tp-candidate-v3-${{ inputs.candidate }}
++        fail-on-cache-miss: true
++    - name: Select compatible units
+       id: plan
+-      if: env.APPROVED_LOCK != '' && env.BUILD_ENV_ID != ''
+-      continue-on-error: true
+       shell: bash
++      env:
++        CANDIDATE_LOCK: ${{ inputs.candidate }}
++        BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+       run: python3 .github/scripts/third_party_cache_workflow.py plan
+     - name: Restore each eligible unit
+       if: steps.plan.outputs.transfer == 'true'
+-      continue-on-error: true
+       uses: ./.third-party-ci/restore-bundles
+-    - name: Verify units and populate this checkout
+-      if: steps.plan.outputs.ready == 'true'
+-      continue-on-error: true
++    - name: Verify units and populate the local cache used by setup.py
++      if: steps.plan.outputs.lock != ''
+       shell: bash
++      env:
++        APPROVED_LOCK: ${{ steps.plan.outputs.lock }}
++        BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+       run: python3 .github/scripts/third_party_cache_workflow.py restore
+diff --git a/.github/scripts/third_party_activation.py b/.github/scripts/third_party_activation.py
+index d09bd7d6..b413b487 100644
+--- a/.github/scripts/third_party_activation.py
++++ b/.github/scripts/third_party_activation.py
+@@ -1,155 +1,78 @@
+-"""Keep the manually approved image and seed separate from refreshed locks."""
++"""Find the newest verified manifest published by this repository's main workflow."""
+ 
+ import json
+ import os
+ import re
+-import subprocess
+-import sys
++from urllib.parse import quote
++from urllib.request import Request, urlopen
+ 
+-from third_party_cache_workflow import (
+-    DIGEST,
+-    configure,
+-    output,
+-    site_config,
+-    target_config,
+-)
++BRANCH = "main"
++WORKFLOW = ".github/workflows/third-party-refresh.yml"
+ 
+-ACTIVE = "KERNEL_THIRD_PARTY_ACTIVE_LOCKS"
+-CONFIG = "KERNEL_THIRD_PARTY_CI"
+ 
+-
+-def active_targets(targets, raw):
+-    """Bad or obsolete overrides fall back to the operator's original seed."""
+-    try:
+-        overrides = json.loads(raw)
+-    except ValueError:
+-        overrides = None
+-    if not isinstance(overrides, dict):
+-        print("::warning::Ignoring invalid active locks; using manual seeds.")
+-        return targets
+-    result = dict(targets)
+-    for name, cfg in targets.items():
+-        entry = overrides.get(name)
+-        if (
+-            isinstance(cfg, dict)
+-            and cfg.get("auto_refresh") is True
+-            and isinstance(entry, dict)
+-            and entry.get("image") == cfg.get("image")
+-            and entry.get("seed") == cfg.get("lock")
+-            and isinstance(cfg.get("lock"), str)
+-            and re.fullmatch(DIGEST, cfg["lock"])
+-            and isinstance(entry.get("lock"), str)
+-            and re.fullmatch(DIGEST, entry["lock"])
+-        ):
+-            result[name] = dict(cfg, lock=entry["lock"])
+-    return result
+-
+-
+-def select(name):
+-    if not re.fullmatch(r"9\.2\.0-(a3|950)|9\.[23]\.0-(a3|950)-(x86_64|aarch64)", name):
+-        raise ValueError("Unknown refresh target")
+-    cfg = site_config()[name]
+-    if cfg.get("auto_refresh") is not True:
+-        raise ValueError("Target not enabled")
+-    target_config(cfg)
+-    sdk, device, *host = name.split("-")
+-    os.environ.update(
+-        CANN_VERSION=sdk,
+-        NPU_HARDWARE=device,
+-        RELEASE_ARCH=host[0] if host else "pr",
+-        REQUESTED_OPERATION="consume",
+-    )
+-    configure()
+-    output("cann", sdk)
+-    output("device", device)
+-
+-
+-def updated_map(config, active, name, image, previous, candidate, source):
+-    if not isinstance(active, dict) or not isinstance(config, dict):
+-        raise ValueError("Invalid repository settings")
+-    cfg = config[name]
+-    current = active_targets(config, json.dumps(active))[name]
+-    if (
+-        cfg.get("auto_refresh") is not True
+-        or target_config(current) != {"image": image, "lock": previous}
+-        or not re.fullmatch(DIGEST, candidate)
+-        or not re.fullmatch("[a-f0-9]{40}", source)
+-    ):
+-        raise ValueError("Target disabled, seed changed, or stale candidate")
+-    result = dict(active)
+-    if candidate != previous:
+-        result[name] = dict(
+-            image=image,
+-            seed=cfg["lock"],
+-            lock=candidate,
+-            previous=previous,
+-            source=source,
+-        )
+-    return result
+-
+-
+-def variable(name, value=None):
+-    """Only the protected promotion job has a token for repository variables."""
+-    endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/variables/{name}"
+-    args = ["gh", "api", endpoint]
+-    if value is None:
+-        return json.loads(subprocess.check_output(args + ["--jq", ".value"], text=True))
+-    body = json.dumps(
+-        dict(name=name, value=json.dumps(value, sort_keys=True, separators=(",", ":")))
+-    )
+-    subprocess.run(
+-        args + ["--method", "PATCH", "--input", "-"], input=body, check=True, text=True
++def api(path, *, binary=False):
++    url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
++    request = Request(f"{url}/{path}")
++    request.add_unredirected_header(
++        "Authorization", "Bearer " + os.environ["GITHUB_TOKEN"]
+     )
++    with urlopen(request, timeout=15) as response:
++        return response.read() if binary else json.load(response)
+ 
+ 
+-def cache_disabled():
+-    # The variable is optional. A failed API request must not look like an
+-    # absent switch, even when the run was queued before the operator stopped it.
+-    endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/variables"
+-    query = (
+-        '.variables[] | select(.name == "KERNEL_THIRD_PARTY_CACHE_DISABLED") | .value'
+-    )
+-    value = subprocess.check_output(
+-        ["gh", "api", "--paginate", endpoint, "--jq", query], text=True
+-    )
+-    return value.strip().lower() == "true"
+-
+-
+-def promote(name):
+-    # This job runs on a hosted runner, after an independent read-only job.
+-    from third_party_refresh_targets import affected, git
+-
+-    if os.environ["GITHUB_REF"] != "refs/heads/main":
+-        raise ValueError("Only main can activate a verified candidate")
+-    source = os.environ["GITHUB_SHA"]
+-    head = git("rev-parse", "HEAD").decode().strip()
+-    if not re.fullmatch("[a-f0-9]{40}", source):
+-        raise ValueError("Invalid refresh revision")
+-    git("merge-base", "--is-ancestor", source, head)
+-    if affected([name], source, head):
+-        raise ValueError("The target changed on main while this job was building")
+-    # Read fresh state inside the serialized job. The run's vars snapshot can be stale.
+-    before = variable(ACTIVE)
+-    after = updated_map(
+-        variable(CONFIG),
+-        before,
+-        name,
+-        os.environ["PINNED_IMAGE"],
+-        os.environ["PREVIOUS_LOCK"],
+-        os.environ["CANDIDATE_LOCK"],
+-        source,
+-    )
+-    if after == before:
+-        print("Repaired the existing cache without changing its lock.")
+-        return
+-    if cache_disabled():
+-        print("Cache disabled. Leaving the approved lock unchanged.")
+-        return
+-    variable(ACTIVE, after)
+-    if variable(ACTIVE) != after:
+-        raise RuntimeError("Repository variable read-back differs from verified locks")
+-    print("Activated verified cache for", name, "from", source)
++def latest(target):
++    repo = int(os.environ["GITHUB_REPOSITORY_ID"])
++    name = "sgl-ci-tp-verified-v3-" + target
++    artifacts = api(f"actions/artifacts?name={quote(name, safe='')}&per_page=100")
++    candidates = []
++    for artifact in artifacts["artifacts"]:
++        source = artifact.get("workflow_run") or {}
++        if (
++            artifact["name"] == name
++            and not artifact["expired"]
++            and source.get("repository_id") == source.get("head_repository_id") == repo
++            and source.get("head_branch") == BRANCH
++            and re.fullmatch("[0-9a-f]{40}", source.get("head_sha") or "")
++        ):
++            candidates.append(
++                (int(source["id"]), int(artifact["id"]), source["head_sha"])
++            )
++
++    # A rerun gets a new artifact ID but keeps its old run ID. A sibling
++    # target may still be running: only verified targets publish this name.
++    head = None
++    for run_id, artifact_id, sha in sorted(candidates, reverse=True):
++        run = api(f"actions/runs/{run_id}")
++        if (
++            run["id"] != run_id
++            or run["path"] != WORKFLOW
++            or run["event"] not in ("push", "workflow_dispatch")
++            or run["head_branch"] != BRANCH
++            or run["head_sha"] != sha
++        ):
++            continue
++        # head_branch alone cannot distinguish a tag named main. Require
++        # the workflow revision to belong to the actual branch's history.
++        if head is None:
++            head = api(f"branches/{quote(BRANCH, safe='')}")["commit"]["sha"]
++        if sha != head:
++            # Only page one includes the (potentially large) changed-file list.
++            comparison = api(f"compare/{sha}...{head}?per_page=1&page=2")
++            if comparison["merge_base_commit"]["sha"] != sha:
++                continue
++        return run_id, artifact_id
++
++
++def main():
++    selected = latest(os.environ["TARGET"])
++    if selected:
++        run_id, artifact_id = selected
++        print(f"Using verified manifest {artifact_id} from run {run_id}")
++        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
++            print(f"run_id={run_id}\nartifact_id={artifact_id}", file=output)
++    else:
++        print("No verified third-party manifest found for this target.")
+ 
+ 
+ if __name__ == "__main__":
+-    {"select": select, "promote": promote}[sys.argv[1]](os.environ["TARGET"])
++    main()
+diff --git a/.github/scripts/third_party_cache_workflow.py b/.github/scripts/third_party_cache_workflow.py
+index 3fcdc1d5..5d9177e3 100644
+--- a/.github/scripts/third_party_cache_workflow.py
++++ b/.github/scripts/third_party_cache_workflow.py
+@@ -8,19 +8,12 @@ import re
+ import subprocess
+ import sys
+ import tempfile
+-from importlib.metadata import distributions
++from importlib.metadata import version
+ from pathlib import Path
+ 
+-DIGEST = r"sha256:[a-f0-9]{64}"
+ WORKSPACE = Path(os.environ.get("GITHUB_WORKSPACE", "."))
+ TRANSFER = WORKSPACE / ".third-party-ci"
+ LOCK = TRANSFER / "artifacts.json"
+-HARDWARE = {"a3": ("2201", "aarch64"), "950": ("3510", "x86_64")}
+-PREPARED_RECEIPT = Path("/opt/sgl-kernel-ci/prepared-dependencies.json")
+-INSTALL_SCRIPTS = (
+-    "scripts/npu_ci_install_dependency.sh",
+-    "scripts/prepare_kernel_tests.sh",
+-)
+ 
+ 
+ def output(name, value):
+@@ -28,221 +21,50 @@ def output(name, value):
+         print(f"{name}={value}", file=stream)
+ 
+ 
+-def target_config(config, *, seed=False):
+-    if not isinstance(config, dict):
+-        raise ValueError("missing target configuration")
+-    image = config.get("image")
+-    if not isinstance(image, str) or not re.fullmatch(
+-        r"[a-z0-9][a-z0-9./:_-]*@" + DIGEST, image
+-    ):
+-        raise ValueError("an immutable registry image digest is required")
+-    lock = config.get("lock", "")
+-    if not isinstance(lock, str) or (lock and not re.fullmatch(DIGEST, lock)):
+-        raise ValueError("the approved lock must be a SHA-256 digest")
+-    if not seed and not lock:
+-        raise ValueError("no approved lock for this target")
+-    return {"image": image, "lock": lock}
+-
+-
+-def site_config():
+-    targets = json.loads(os.environ.get("SITE_CONFIG") or "{}")
+-    if not isinstance(targets, dict):
+-        raise ValueError("expected a target map")
+-    if os.environ.get("ACTIVE_LOCKS"):
+-        from third_party_activation import active_targets
+-
+-        return active_targets(targets, os.environ["ACTIVE_LOCKS"])
+-    return targets
+-
+-
+-def release_targets():
+-    """Only approved Release targets can override the stock matrix image."""
+-    approved = {}
+-    try:
+-        targets = site_config()
+-    except ValueError:
+-        print("::warning::Invalid third-party configuration. Using stock images.")
+-        targets = {}
+-    for name, config in targets.items():
+-        if not re.fullmatch(r"9\.[23]\.0-(a3|950)-(aarch64|x86_64)", name):
+-            continue
+-        try:
+-            approved[name] = target_config(config)
+-        except ValueError as exc:
+-            print(f"::notice::{name}: {exc}. Using the stock image.")
+-    output("targets", json.dumps(approved, separators=(",", ":")))
+-
+-
+-def configure():
+-    sdk, hardware = os.environ["CANN_VERSION"], os.environ["NPU_HARDWARE"]
+-    host = os.environ.get("RELEASE_ARCH") or "pr"
+-    operation = os.environ.get("REQUESTED_OPERATION")
+-    try:
+-        if hardware not in HARDWARE or host not in ("pr", "x86_64", "aarch64"):
+-            raise ValueError("unsupported host or target")
+-        if sdk != "9.2.0" and not (host != "pr" and sdk == "9.3.0"):
+-            raise ValueError("unsupported CANN version for this workflow")
+-        name = f"{sdk}-{hardware}"
+-        if host != "pr":
+-            name += "-" + host
+-        config = target_config(site_config().get(name), seed=operation == "seed")
+-    except ValueError as error:
+-        if operation:
+-            raise SystemExit(f"Cannot run this target: {error}") from None
+-        print(f"::notice::Skipping the cache pilot: {error}")
+-        return
+-    arch, pr_host = HARDWARE[hardware]
+-    if host == "pr":
+-        runner = "linux-amd64-a5-1" if hardware == "950" else "linux-aarch64-a3-800t-2"
+-    else:
+-        runner = ["self-hosted", "Linux", "X64" if host == "x86_64" else "ARM64", "cpu"]
+-    output("runner", json.dumps(runner))
+-    output("image", config["image"])
+-    output("lock", config["lock"])
+-    output("arch", arch)
+-    output("host", pr_host if host == "pr" else host)
+-    output("profile", "pr" if host == "pr" else "release")
+-
+-
+ def hash_file(path):
+     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+ 
+ 
+-def verify_target():
+-    if platform.machine() != os.environ["EXPECTED_HOST"]:
+-        raise RuntimeError("Runner host CPU does not match the configured target")
+-    sys.path.insert(0, str(Path.cwd() / "python/sgl_kernel_npu"))
+-    from build_tools.third_party import detect_cann_version
+-
+-    if detect_cann_version() != os.environ["CANN_VERSION"]:
+-        raise RuntimeError("Active CANN SDK does not match the selected CI target")
+-
+-
+-def installed_environment():
++def identity():
++    """Run under the same login shell and Python as the real build."""
++    os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+     import torch
+ 
+-    dpkg = subprocess.check_output(
+-        [
+-            "dpkg-query",
+-            "-W",
+-            "-f=${binary:Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\n",
+-        ]
+-    )
+-    packages = sorted((dist.metadata["Name"], dist.version) for dist in distributions())
+-    return {
+-        "dpkg": sorted(dpkg.decode().splitlines()),
+-        "python_packages": packages,
+-        "torch_cxx11_abi": torch.compiled_with_cxx11_abi(),
+-    }
+-
++    def compiler(command, flag):
++        return subprocess.check_output([command, flag], text=True).strip()
+ 
+-def json_digest(data):
+-    return (
+-        "sha256:"
+-        + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
++    # Recipe, SDK metadata, CPU, Python SOABI, libc and flags are already
++    # checked by the portable reader. Do not fingerprint unrelated packages.
++    cc, cxx = os.getenv("CC", "cc"), os.getenv("CXX", "c++")
++    stdlib = Path(compiler(cxx, "-print-file-name=libstdc++.so.6"))
++    if not stdlib.is_absolute():
++        raise ValueError("Cannot identify the C++ runtime")
++    print(
++        json.dumps(
++            {
++                "host": platform.machine(),
++                "torch": torch.__version__,
++                "torch_npu": version("torch-npu"),
++                "torch_cxx11_abi": torch.compiled_with_cxx11_abi(),
++                "cc": compiler(cc, "--version"),
++                "cxx": compiler(cxx, "--version"),
++                "libstdc++": hash_file(stdlib),
++            },
++            sort_keys=True,
++        )
+     )
+ 
+ 
+ def environment():
+-    identity = {"image": os.environ["PINNED_IMAGE"], **installed_environment()}
+-    for field, value in identity.items():
+-        print(f"Build environment {field}: {json_digest(value)}")
+-    output("id", json_digest(identity))
+-
+-
+-def preparation_receipt():
+-    import torch
+-
+-    verify_target()
+-    hardware = os.environ["NPU_HARDWARE"]
+-    profile = os.environ.get("CACHE_PROFILE", "pr")
+-    if profile not in ("pr", "release") or hardware not in HARDWARE:
+-        raise ValueError("Unknown cache profile or hardware target")
+-    if profile == "pr" and platform.machine() != HARDWARE[hardware][1]:
+-        raise ValueError("Host CPU does not match the requested hardware target")
+-    installed = installed_environment()
+-    names = {name.lower().replace("_", "-") for name, _ in installed["python_packages"]}
+-    required = {
+-        "torch",
+-        "torch-npu",
+-        "setuptools",
+-        "wheel",
+-        "build",
+-        "pybind11",
+-    }
+-    scripts = INSTALL_SCRIPTS[:1]
+-    overrides = ["TORCH_CACHE_URL", "PYPI_CACHE_URL"]
+-    if profile == "pr":
+-        scripts = INSTALL_SCRIPTS
+-        overrides += ["TRITON_ASCEND_WHL", "TILELANG_ASCEND_WHL"]
+-        required.add("triton-ascend")
+-    if required - names:
+-        raise ValueError(f"Missing build packages: {sorted(required - names)}")
+-    versions = {}
+-    for tool in ("c++", "cmake", "git", "make", "ninja", "ccache", "uv"):
+-        versions[tool] = subprocess.check_output(
+-            [tool, "--version"], text=True, env={**os.environ, "LC_ALL": "C"}
+-        ).strip()
+-    sdk = Path(os.environ["ASCEND_HOME_PATH"])
+-    return {
+-        "schema": 2,
+-        "profile": profile,
+-        "cann": os.environ["CANN_VERSION"],
+-        "hardware": hardware,
+-        "host": platform.machine(),
+-        "python": sys.version,
+-        "torch": str(torch.__version__),
+-        "sdk_metadata": {
+-            name: hash_file(sdk / name)
+-            for name in ("version.cfg", "compiler/version.info")
+-            if (sdk / name).is_file()
+-        },
+-        "scripts": {name: hash_file(Path(name)) for name in scripts},
+-        "install_overrides": json_digest({k: os.environ.get(k) for k in overrides}),
+-        "tools": versions,
+-        **{key: json_digest(value) for key, value in installed.items()},
+-    }
+-
+-
+-def record_preparation():
+-    receipt = preparation_receipt()
+-    PREPARED_RECEIPT.parent.mkdir(parents=True, exist_ok=True)
+-    PREPARED_RECEIPT.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+-
+-
+-def prepared():
+-    try:
+-        if not PREPARED_RECEIPT.is_file():
+-            print("No prepared image receipt. Rebuild the pinned CI image.")
+-            return False
+-        expected = json.loads(PREPARED_RECEIPT.read_text())
+-        actual = preparation_receipt()
+-        if not isinstance(expected, dict):
+-            raise ValueError("invalid receipt")
+-        changed = sorted(
+-            k
+-            for k in expected.keys() | actual.keys()
+-            if k not in expected or k not in actual or expected[k] != actual[k]
+-        )
+-        if changed:
+-            raise ValueError("changed fields: " + ", ".join(changed))
+-    except (
+-        AttributeError,
+-        ImportError,
+-        KeyError,
+-        OSError,
+-        RuntimeError,
+-        ValueError,
+-        subprocess.SubprocessError,
+-    ) as exc:
+-        print(
+-            f"Prepared dependencies unavailable ({exc}). Rebuild the pinned CI image."
+-        )
+-        return False
+-    print(
+-        "Prepared image matches this checkout, target, and installed build environment."
+-    )
+-    return True
++    lines = subprocess.check_output(
++        [*build_python(), str(Path(__file__).resolve()), "identity"], text=True
++    ).splitlines()
++    info = json.loads(lines[-1])
++    if info["host"] != os.environ["EXPECTED_HOST"]:
++        raise ValueError("Unexpected host for third-party cache")
++    fingerprint = hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()
++    print(f"Third-party build environment: {fingerprint}")
++    output("id", "sha256:" + fingerprint)
+ 
+ 
+ def build_python():
+@@ -298,7 +120,7 @@ def bundle_action(keys, *, publish):
+         step = {
+             "name": f"{mode} bundle {key[:12]}",
+             "with": {
+-                "key": f"sgl-ci-tp-bundle-v2-{key}",
++                "key": f"sgl-ci-tp-bundle-v3-{key}",
+                 "path": f".third-party-ci/bundles/{key}.zip",
+             },
+         }
+@@ -325,17 +147,22 @@ def bundle_action(keys, *, publish):
+ 
+ 
+ def plan():
+-    expected = os.environ.get("APPROVED_LOCK", "")
+-    if not LOCK.is_file() or hash_file(LOCK) != expected:
+-        print("Approved lock not restored. Running the ordinary cold build.")
++    if not LOCK.is_file() or LOCK.is_symlink():
++        print("No verified manifest available. Building missing units from source.")
+         return
++    # The previous manifest is an artifact of a verified main job. During
++    # verification the build job supplies the digest independently of Cache.
++    expected = hash_file(LOCK)
++    candidate = os.environ.get("CANDIDATE_LOCK")
++    if candidate and expected != candidate:
++        raise ValueError("Downloaded manifest differs from the build job output")
+     units = cli("keys", expected)
+     for unit in units:
+         print(unit["name"], unit["status"], unit.get("reason", ""))
+     keys = [unit["key"] for unit in units if unit["status"] == "key"]
+     print(f"Eligible third-party units: {len(keys)}/{len(units)}")
+     bundle_action(keys, publish=False)
+-    output("ready", "true")
++    output("lock", expected)
+ 
+ 
+ def bundle(action, source, destination):
+@@ -479,7 +306,7 @@ def pack_candidate(transfer, reused, *, baseline=None):
+     ):
+         raise ValueError("Incomplete candidate key plan")
+     if baseline and any(row["build_environment_sha256"] != baseline for row in planned):
+-        raise ValueError("Build environment changed during refresh. Run a manual seed.")
++        raise ValueError("Build environment changed during refresh.")
+     keys = {row["name"]: row["key"] for row in planned}
+     if any(keys.get(name) != key for name, key in reused.items()):
+         raise ValueError("A verified unit changed during the build")
+@@ -502,24 +329,15 @@ def pack_candidate(transfer, reused, *, baseline=None):
+     return identity, [unit["key"] for unit in units]
+ 
+ 
+-def seed():
+-    identity, keys = pack_candidate(TRANSFER, {})
+-    bundle_action(keys, publish=True)
+-    output("lock", identity)
+-    print(f"Exported or verified all {len(keys)} units. Checking remote availability.")
+-
+-
+ def verified_units(*, allow_missing=False):
+     """Revalidate the local v1 records without fetching or compiling anything."""
+     approved = os.environ["APPROVED_LOCK"]
+     if not approved or not LOCK.is_file() or hash_file(LOCK) != approved:
+-        raise ValueError("Missing or invalid approved lock. Run a manual seed.")
++        raise ValueError("Missing or invalid approved lock.")
+     previous = json.loads(LOCK.read_bytes())
+     baseline = previous.get("build_environment_sha256")
+     if not previous["units"] or not baseline:
+-        raise ValueError(
+-            "Missing build environment in approved lock. Run a manual seed."
+-        )
++        raise ValueError("Missing build environment in approved lock.")
+ 
+     # An empty store lets restore check the actual local files, origin key and
+     # content against the lock. It quarantines stale entries before any rebuild.
+@@ -531,7 +349,10 @@ def verified_units(*, allow_missing=False):
+     for row in units:
+         name = row["name"]
+         if row["build_environment_sha256"] != baseline:
+-            raise ValueError("Build environment changed. Run a manual seed.")
++            if allow_missing and all(u["status"] == "miss" for u in units):
++                print("Build dependencies changed. Rebuilding this target.")
++                return {}, [u["name"] for u in units], None
++            raise ValueError("Build environment changed.")
+         if row["status"] == "local-hit" and bundle_path(row["key"]).is_file():
+             reused[name] = row["key"]
+         elif allow_missing and row["status"] == "miss":
+@@ -552,8 +373,8 @@ def build_missing(version, arch, jobs, *names):
+     if tp.detect_cann_version() != version or int(jobs) < 1:
+         raise ValueError("Invalid refresh build environment")
+     plan = tp.resolve_plan(version, arch, int(jobs))
+-    selected = [item for item in plan if item["name"] in names]
+-    if not names or tuple(item["name"] for item in selected) != names:
++    selected = [item for item in plan if item["name"] in names] if names else plan
++    if not selected or (names and tuple(item["name"] for item in selected) != names):
+         raise ValueError("Unexpected missing units")
+     # Never promote a residual local hit as an output of this refresh.
+     for item in selected:
+@@ -566,8 +387,12 @@ def build_missing(version, arch, jobs, *names):
+ 
+ 
+ def refresh():
+-    reused, missing, baseline = verified_units(allow_missing=True)
+-    if missing:
++    approved = os.environ.get("APPROVED_LOCK")
++    reused, missing, baseline = {}, [], None
++    if approved:
++        reused, missing, baseline = verified_units(allow_missing=True)
++    if not approved or missing:
++        print("Building third-party units:", ", ".join(missing) or "all", flush=True)
+         subprocess.run(
+             [
+                 *build_python(),
+@@ -586,7 +411,7 @@ def refresh():
+         stage = Path(scratch) / "candidate"
+         (stage / "bundles").mkdir(parents=True)
+         identity, keys = pack_candidate(stage, reused, baseline=baseline)
+-        if not keys and identity == os.environ["APPROVED_LOCK"]:
++        if not keys and identity == approved:
+             print("All units verified. No cache update needed.")
+             return
+         downloaded = TRANSFER.rename(Path(scratch) / "download")
+@@ -602,18 +427,11 @@ def refresh():
+ 
+ if __name__ == "__main__":
+     command = sys.argv[1]
+-    if command == "prepared":
+-        sys.exit(0 if prepared() else 1)
+     {
+-        "configure": configure,
+-        "release-targets": release_targets,
+-        "verify-target": verify_target,
++        "identity": identity,
+         "environment": environment,
+-        "record-preparation": record_preparation,
+         "plan": plan,
+-        "check-hits": lambda: check_hits(Path(sys.argv[2])),
+         "restore": restore,
+-        "seed": seed,
+         "refresh": refresh,
+         "verify-restored": verified_units,
+         "verify-wheel": verify_wheel,
+diff --git a/.github/scripts/third_party_refresh_targets.py b/.github/scripts/third_party_refresh_targets.py
+index 78d52850..82088fbc 100644
+--- a/.github/scripts/third_party_refresh_targets.py
++++ b/.github/scripts/third_party_refresh_targets.py
+@@ -1,19 +1,28 @@
+-"""Choose configured targets from a push, without importing either revision's builders."""
++"""Choose Release targets from a push, without importing either revision's builders."""
+ 
++import io
+ import json
+ import os
+ import re
+ import subprocess
++import sys
++from functools import cache
++from itertools import product
++from zipfile import ZipFile
+ 
+-from third_party_cache_workflow import output, site_config, target_config
++from third_party_activation import api, latest
++from third_party_cache_workflow import output
+ 
+ SHARED = {
+     "python/sgl_kernel_npu/build_tools/cann.py",
+     "python/sgl_kernel_npu/build_tools/third_party.py",
+     "scripts/third_party_ci_cache.py",
+     ".github/scripts/third_party_cache_workflow.py",
++    ".github/workflows/build_and_release.yml",
++    ".github/workflows/third-party-refresh-target.yml",
++    "scripts/npu_ci_install_dependency.sh",
++    ".github/scripts/release_kernel.sh",
+ }
+-RELEASE_SHELL = ".github/scripts/release_kernel.sh"
+ 
+ 
+ def git(*args):
+@@ -28,7 +37,7 @@ def profiles(ref):
+     for raw in paths.split(b"\0"):
+         path = os.fsdecode(raw)
+         match = re.fullmatch(
+-            r"third_party/profiles/cann-(9\.[23]\.0)/([^/]+)\.json", path
++            r"third_party/profiles/cann-(\d+\.\d+\.\d+)/([^/]+)\.json", path
+         )
+         if not match:
+             continue
+@@ -74,7 +83,7 @@ def affected(names, before, after):
+     changed = set(map(os.fsdecode, raw.split(b"\0")))
+     if SHARED & changed:
+         return names
+-    selected = {n for n in names if RELEASE_SHELL in changed and n.count("-") == 2}
++    selected = set()
+     if any(path.startswith("third_party/") for path in changed):
+         old, new = profiles(before), profiles(after)
+         for name in names:
+@@ -87,32 +96,66 @@ def affected(names, before, after):
+     return sorted(selected)
+ 
+ 
++def targets(matrix):
++    versions = {
++        entry["cann_version"]: entry["image_version"]
++        for entry in matrix["include"]
++        if "image_version" in entry
++    }
++    return {
++        f"{sdk}-{board}-{host}": dict(
++            target=f"{sdk}-{board}-{host}",
++            cann=sdk,
++            device=board,
++            host=host,
++            image_version=versions[sdk],
++        )
++        for sdk, board, host in product(
++            matrix["cann_version"], matrix["npu_hardware"], matrix["arch"]
++        )
++    }
++
++
++@cache
++def available_bundles():
++    """List only this cache family on main, once per planning job."""
++    prefix = "sgl-ci-tp-bundle-v3-"
++    keys = set()
++    page = 1
++    while True:
++        entries = api(
++            f"actions/caches?ref=refs/heads/main&key={prefix}&per_page=100&page={page}"
++        )["actions_caches"]
++        keys.update(entry["key"].removeprefix(prefix) for entry in entries)
++        if len(entries) < 100:
++            return keys
++        page += 1
++
++
++def needs_repair(name):
++    previous = latest(name)
++    if not previous:
++        return True
++    # A manifest can outlive its bundles. Read only the small verified JSON.
++    _, artifact_id = previous
++    archive = api(f"actions/artifacts/{artifact_id}/zip", binary=True)
++    with ZipFile(io.BytesIO(archive)) as zf:
++        keys = json.loads(zf.read("artifacts.json")).get("bundle_keys")
++    return not keys or not available_bundles().issuperset(keys)
++
++
+ def main():
+-    names = []
+-    for name, config in site_config().items():
+-        if not isinstance(config, dict) or config.get("auto_refresh") is not True:
+-            continue
+-        if not re.fullmatch(
+-            r"9\.2\.0-(a3|950)|9\.[23]\.0-(a3|950)-(x86_64|aarch64)", name
+-        ):
+-            continue
+-        try:
+-            target_config(config)
+-        except ValueError as exc:
+-            print(f"::warning::Skipping {name}: {exc}")
+-            continue
+-        names.append(name)
++    available = targets(json.load(sys.stdin))
+     selected = affected(
+-        sorted(names), os.getenv("EVENT_BEFORE"), os.getenv("EVENT_AFTER", "")
++        sorted(available), os.getenv("EVENT_BEFORE"), os.getenv("EVENT_AFTER", "")
+     )
+-    if selected and not isinstance(
+-        json.loads(os.getenv("ACTIVE_LOCKS") or "null"), dict
+-    ):
+-        raise ValueError(
+-            "Initialize KERNEL_THIRD_PARTY_ACTIVE_LOCKS to {} before enabling refresh"
+-        )
+-    output("matrix", json.dumps({"include": [{"target": n} for n in selected]}))
+-    output("has_targets", "true" if selected else "false")
++    # Also bootstrap on the first main push after opting in, even if the
++    # change is unrelated. Do not start compiler jobs for healthy targets.
++    rows = [
++        row for name, row in available.items() if name in selected or needs_repair(name)
++    ]
++    output("matrix", json.dumps({"include": rows}))
++    output("has_targets", "true" if rows else "false")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/.github/third-party-ci.Dockerfile b/.github/third-party-ci.Dockerfile
+deleted file mode 100644
+index 5d91f834..00000000
+--- a/.github/third-party-ci.Dockerfile
++++ /dev/null
+@@ -1,26 +0,0 @@
+-# syntax=docker/dockerfile:1
+-# Build from the repository root with an immutable CANN BASE_IMAGE and the
+-# same CANN_VERSION and NPU_HARDWARE as the intended cache job.
+-ARG BASE_IMAGE
+-FROM ${BASE_IMAGE}
+-ARG BASE_IMAGE
+-ARG CANN_VERSION
+-ARG NPU_HARDWARE
+-# Release only installs the publishing job dependencies, without PR test packages.
+-ARG CACHE_PROFILE=pr
+-
+-RUN --mount=type=bind,source=scripts,target=/tmp/sgl-ci/scripts \
+-    --mount=type=bind,source=.github/scripts,target=/tmp/sgl-ci/.github/scripts \
+-    --mount=type=bind,source=python/sgl_kernel_npu/build_tools,target=/tmp/sgl-ci/python/sgl_kernel_npu/build_tools \
+-    bash -euc '[[ "$BASE_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]] || { echo "Supply a digest-pinned BASE_IMAGE" >&2; exit 1; }; \
+-      case "$NPU_HARDWARE" in a3|950) ;; *) echo "Supply NPU_HARDWARE=a3 or 950" >&2; exit 1 ;; esac; \
+-      cd /tmp/sgl-ci; \
+-      pip install uv; \
+-      bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"; \
+-      if [[ "$CACHE_PROFILE" == pr ]]; then \
+-        config="$(mktemp)"; \
+-        GIT_CONFIG_GLOBAL="$config" GITHUB_WORKSPACE="$PWD" bash scripts/prepare_kernel_tests.sh --dependencies-only; \
+-        rm -f -- "$config"; \
+-      fi; \
+-      EXPECTED_HOST="$(uname -m)" TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+-        python3 .github/scripts/third_party_cache_workflow.py record-preparation'
+diff --git a/.github/workflows/build_and_release.yml b/.github/workflows/build_and_release.yml
+index 753feedd..945ef898 100644
+--- a/.github/workflows/build_and_release.yml
++++ b/.github/workflows/build_and_release.yml
+@@ -21,36 +21,14 @@ on:
+       - scripts/npu_ci_install_dependency.sh
+ 
+ jobs:
+-  # Only default-branch seeds approved in KERNEL_THIRD_PARTY_CI are eligible.
+-  # Example key: 9.2.0-950-x86_64. Each value contains an image digest and lock.
+-  release-cache:
+-    if: github.event_name == 'release' && vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' && vars.KERNEL_THIRD_PARTY_CI != ''
+-    runs-on: ubuntu-latest
+-    permissions:
+-      contents: read
+-    continue-on-error: true
+-    outputs:
+-      targets: ${{ steps.select.outputs.targets }}
+-    steps:
+-      - uses: actions/checkout@v6
+-        with:
+-          sparse-checkout: .github/scripts
+-          persist-credentials: false
+-      - id: select
+-        env:
+-          ACTIVE_LOCKS: ${{ vars.KERNEL_THIRD_PARTY_ACTIVE_LOCKS }}
+-          SITE_CONFIG: ${{ vars.KERNEL_THIRD_PARTY_CI }}
+-        run: python3 .github/scripts/third_party_cache_workflow.py release-targets
+-
+   build-and-release:
+-    needs: release-cache
+-    if: ${{ !cancelled() }}
+     cache-mode: read
+     defaults:
+       run:
+         shell: bash
+     permissions:
+       contents: write
++      actions: read
+     strategy:
+       fail-fast: false
+       matrix:
+@@ -75,12 +53,8 @@ jobs:
+       - ${{ matrix.runner_arch }}
+       - cpu
+     container:
+-      image: >-
+-        ${{ vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' && fromJSON(needs.release-cache.outputs.targets || '{}')[format('{0}-{1}-{2}', matrix.cann_version, matrix.npu_hardware, matrix.arch)].image ||
+-            format('swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:{0}-{1}-ubuntu22.04-py3.12', matrix.image_version, matrix.npu_hardware) }}
++      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:${{ matrix.image_version }}-${{ matrix.npu_hardware }}-ubuntu22.04-py3.12
+     env:
+-      PINNED_IMAGE: ${{ vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' && fromJSON(needs.release-cache.outputs.targets || '{}')[format('{0}-{1}-{2}', matrix.cann_version, matrix.npu_hardware, matrix.arch)].image || '' }}
+-      APPROVED_LOCK: ${{ vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' && fromJSON(needs.release-cache.outputs.targets || '{}')[format('{0}-{1}-{2}', matrix.cann_version, matrix.npu_hardware, matrix.arch)].lock || '' }}
+       CACHE_PROFILE: release
+       # ARM64 arch 3510 keeps the previous schedule even on a partial cache hit.
+       BUILD_JOBS: >-
+@@ -97,31 +71,14 @@ jobs:
+         with:
+           submodules: recursive
+ 
+-      - name: Check the prepared Release image
+-        if: env.PINNED_IMAGE != '' && env.APPROVED_LOCK != ''
+-        id: identity
+-        env:
+-          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+-        run: |
+-          helper=.github/scripts/third_party_cache_workflow.py
+-          python3 "$helper" verify-target
+-          if python3 "$helper" prepared; then
+-            python3 "$helper" environment || echo "::warning::Cache identity unavailable."
+-          else
+-            echo "::warning::Prepared image out of date. Installing dependencies for a cold build."
+-          fi
+-
+       - name: Install dependency
+-        if: steps.identity.outputs.id == ''
+         run: |
+           bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
+ 
+       - name: Restore verified third-party units
+-        if: steps.identity.outputs.id != ''
++        if: github.event_name == 'release' && vars.KERNEL_THIRD_PARTY_CACHE_ENABLED == 'true'
+         uses: ./.github/actions/restore-third-party
+         continue-on-error: true
+-        env:
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+ 
+       - name: Build SGL-Kernel-NPU for ${{ matrix.npu_hardware }}
+         run: |
+@@ -130,7 +87,6 @@ jobs:
+             options=(--third-party-workers 2 --overlap-native)
+           fi
+           echo "Kernel build: --jobs $BUILD_JOBS ${options[*]}"
+-          echo "Release image: ${PINNED_IMAGE:-stock}, shared lock: ${APPROVED_LOCK:-none}"
+           # Preserve the build's output and exit code. The monitor sees EOF when the build ends.
+           {
+             meter=.github/scripts/release_build_resources.py
+diff --git a/.github/workflows/pr-build-kernel-wheel.yml b/.github/workflows/pr-build-kernel-wheel.yml
+index 6acf4c38..5a30e5dc 100644
+--- a/.github/workflows/pr-build-kernel-wheel.yml
++++ b/.github/workflows/pr-build-kernel-wheel.yml
+@@ -11,25 +11,11 @@ on:
+         type: string
+ 
+ jobs:
+-  cache-pilot:
+-    # Example allowlist: 9.2.0-a3,9.2.0-950. Empty keeps the existing build.
+-    cache-mode: read
+-    if: >-
+-      github.event_name == 'pull_request' &&
+-      vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' &&
+-      contains(format(',{0},', vars.KERNEL_THIRD_PARTY_CI_PR_TARGETS), format(',{0}-{1},', inputs.cann_version, inputs.npu_hardware))
+-    uses: ./.github/workflows/third-party-cache.yml
+-    with:
+-      cann_version: ${{ inputs.cann_version }}
+-      npu_hardware: ${{ inputs.npu_hardware }}
+-
+   build-kernel-wheel:
+-    needs: cache-pilot
+-    # A tolerated pilot failure can report success without producing a wheel.
+-    if: >-
+-      !cancelled() && needs.cache-pilot.result != 'cancelled' &&
+-      (needs.cache-pilot.result != 'success' ||
+-      needs.cache-pilot.outputs.wheel_artifact != format('kernel-wheel-{0}-{1}-{2}', inputs.cann_version, inputs.npu_hardware, github.sha))
++    cache-mode: read
++    permissions:
++      contents: read
++      actions: read
+     name: Build wheel (CANN ${{ inputs.cann_version }}, ${{ inputs.npu_hardware }})
+     runs-on: ${{ inputs.npu_hardware == '950' && 'linux-amd64-a5-1' || 'linux-aarch64-a3-800t-2' }}
+     timeout-minutes: 180
+@@ -38,11 +24,11 @@ jobs:
+     env:
+       CANN_VERSION: ${{ inputs.cann_version }}
+       NPU_HARDWARE: ${{ inputs.npu_hardware }}
++      USE_SHARED_CACHE: ${{ github.event_name == 'pull_request' && vars.KERNEL_THIRD_PARTY_CACHE_ENABLED == 'true' && 'true' || 'false' }}
++      EXPECTED_HOST: ${{ inputs.npu_hardware == '950' && 'x86_64' || 'aarch64' }}
++      ARCH_VERSION: ${{ inputs.npu_hardware == '950' && '3510' || '2201' }}
+       GITHUB_PROXY_URL: "https://gh-proxy.test.osinfra.cn/"
+     steps:
+-      - name: Report the fallback
+-        if: needs.cache-pilot.result != 'skipped'
+-        run: echo "::warning::The cache pilot did not deliver the expected wheel. Running the standard build."
+       - name: Clean git config
+         run: |
+           CONFIG_KEY='http.https://gh-proxy.test.osinfra.cn/.extraheader'
+@@ -60,8 +46,20 @@ jobs:
+         run: |
+           pip install uv
+           bash scripts/npu_ci_install_dependency.sh --cann-version "${{ inputs.cann_version }}"
++          if [ "$USE_SHARED_CACHE" = true ]; then
++            bash scripts/prepare_kernel_tests.sh --dependencies-only
++          fi
++      - name: Restore verified third-party units
++        if: env.USE_SHARED_CACHE == 'true'
++        uses: ./.github/actions/restore-third-party
++        continue-on-error: true
+       - name: Build and install kernel wheel
+-        run: bash scripts/prepare_kernel_tests.sh
++        run: |
++          if [ "$USE_SHARED_CACHE" = true ]; then
++            bash scripts/prepare_kernel_tests.sh --build-only
++          else
++            bash scripts/prepare_kernel_tests.sh
++          fi
+       - name: Upload kernel wheel
+         uses: actions/upload-artifact@v4
+         with:
+diff --git a/.github/workflows/pr-test-build-framework.yml b/.github/workflows/pr-test-build-framework.yml
+index 3704d0e7..a59a0796 100644
+--- a/.github/workflows/pr-test-build-framework.yml
++++ b/.github/workflows/pr-test-build-framework.yml
+@@ -14,6 +14,12 @@ on:
+       - 'scripts/third_party_ci_cache.py'
+       - '.github/scripts/third_party_*.py'
+       - '.github/workflows/pr-test-build-framework.yml'
++      - '.github/workflows/third-party-refresh*.yml'
++      - '.github/actions/*third-party*/action.yml'
++      - '.github/actions/publish-cache-entry/action.yml'
++      - '.github/workflows/build_and_release.yml'
++      - '.github/workflows/pr-build-kernel-wheel.yml'
++      - 'scripts/prepare_kernel_tests.sh'
+   workflow_dispatch:
+ 
+ permissions:
+diff --git a/.github/workflows/pr-test-kernels.yml b/.github/workflows/pr-test-kernels.yml
+index d12232e9..d50e5e67 100644
+--- a/.github/workflows/pr-test-kernels.yml
++++ b/.github/workflows/pr-test-kernels.yml
+@@ -41,8 +41,6 @@ on:
+       - ".github/workflows/pr-test-kernels.yml"
+       - ".github/workflows/pr-test-kernel-group.yml"
+       - ".github/workflows/pr-build-kernel-wheel.yml"
+-      - ".github/workflows/third-party-cache.yml"
+-      - ".github/third-party-ci.Dockerfile"
+       - ".github/scripts/third_party_cache_bundle.py"
+       - ".github/scripts/third_party_cache_workflow.py"
+       - ".github/scripts/third_party_activation.py"
+@@ -171,6 +169,9 @@ jobs:
+           PY
+ 
+   build-kernel-wheel:
++    permissions:
++      contents: read
++      actions: read
+     needs: get-changed-files
+     if: ${{ !cancelled() && needs.get-changed-files.outputs.has_tests == 'true' }}
+     strategy:
+diff --git a/.github/workflows/third-party-cache.yml b/.github/workflows/third-party-cache.yml
+deleted file mode 100644
+index ddbeaddc..00000000
+--- a/.github/workflows/third-party-cache.yml
++++ /dev/null
+@@ -1,225 +0,0 @@
+-name: Third-party build cache pilot
+-
+-on:
+-  workflow_dispatch:
+-    inputs:
+-      operation:
+-        description: Seed a candidate on the default branch, or consume an approved lock
+-        type: choice
+-        options: [consume, seed]
+-        default: consume
+-      cann_version:
+-        type: choice
+-        options: ['9.2.0', '9.3.0']
+-        required: true
+-      npu_hardware:
+-        type: choice
+-        options: [a3, '950']
+-        required: true
+-      release_arch:
+-        description: Select a Release CPU target or the PR test profile (CANN 9.2 only)
+-        type: choice
+-        options: [pr, x86_64, aarch64]
+-        default: pr
+-  workflow_call:
+-    inputs:
+-      cann_version:
+-        required: true
+-        type: string
+-      npu_hardware:
+-        required: true
+-        type: string
+-    outputs:
+-      wheel_artifact:
+-        description: Standard wheel artifact name, or empty if the pilot did not upload a wheel
+-        value: ${{ jobs.build.outputs.wheel_artifact }}
+-
+-permissions:
+-  contents: read
+-
+-env:
+-  CANN_VERSION: ${{ inputs.cann_version }}
+-  NPU_HARDWARE: ${{ inputs.npu_hardware }}
+-
+-jobs:
+-  configure:
+-    # Only the PR caller has a mandatory fallback. Manual checks must fail visibly.
+-    continue-on-error: ${{ github.event_name == 'pull_request' }}
+-    runs-on: ubuntu-latest
+-    outputs:
+-      image: ${{ steps.select.outcome == 'success' && steps.select.outputs.image || '' }}
+-      lock: ${{ steps.select.outputs.lock }}
+-      arch: ${{ steps.select.outputs.arch }}
+-      host: ${{ steps.select.outputs.host }}
+-      runner: ${{ steps.select.outputs.runner }}
+-      profile: ${{ steps.select.outputs.profile }}
+-    steps:
+-      - name: Restrict seeds to a dispatch on the default branch
+-        if: inputs.operation == 'seed' && (github.event_name != 'workflow_dispatch' || github.ref != format('refs/heads/{0}', github.event.repository.default_branch))
+-        run: |
+-          echo "::error::Seed the approved cache from the default branch."
+-          exit 1
+-      - uses: actions/checkout@v4
+-        if: github.event.repository.default_branch != ''
+-        with:
+-          # Only trusted configuration code can select this self-hosted job's image.
+-          ref: ${{ github.event.repository.default_branch }}
+-          persist-credentials: false
+-          sparse-checkout: .github/scripts
+-      - id: select
+-        if: github.event.repository.default_branch != ''
+-        env:
+-          ACTIVE_LOCKS: ${{ vars.KERNEL_THIRD_PARTY_ACTIVE_LOCKS }}
+-          SITE_CONFIG: ${{ vars.KERNEL_THIRD_PARTY_CI }}
+-          RELEASE_ARCH: ${{ inputs.release_arch }}
+-          REQUESTED_OPERATION: ${{ inputs.operation }}
+-        shell: bash
+-        run: |
+-          helper=.github/scripts/third_party_cache_workflow.py
+-          if [[ ! -f "$helper" ]]; then
+-            if [[ -n "$REQUESTED_OPERATION" ]]; then
+-              echo "::error::Publish the pilot configuration helper on the default branch before running a cache check."
+-              exit 1
+-            fi
+-            echo "::notice::Pilot helper not installed on the default branch; skipping the pilot."
+-            exit 0
+-          fi
+-          python3 "$helper" configure
+-
+-  build:
+-    needs: configure
+-    continue-on-error: ${{ github.event_name == 'pull_request' }}
+-    if: >-
+-      (github.event_name != 'pull_request' || vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true') &&
+-      needs.configure.outputs.image != '' && (inputs.operation == 'seed' || needs.configure.outputs.lock != '')
+-    runs-on: ${{ fromJSON(needs.configure.outputs.runner) }}
+-    timeout-minutes: ${{ needs.configure.outputs.profile == 'release' && 360 || 180 }}
+-    container:
+-      image: ${{ needs.configure.outputs.image }}
+-    outputs:
+-      wheel_artifact: ${{ steps.result.outputs.name }}
+-    env:
+-      PINNED_IMAGE: ${{ needs.configure.outputs.image }}
+-      APPROVED_LOCK: ${{ needs.configure.outputs.lock }}
+-      ARCH_VERSION: ${{ needs.configure.outputs.arch }}
+-      EXPECTED_HOST: ${{ needs.configure.outputs.host }}
+-      CACHE_PROFILE: ${{ needs.configure.outputs.profile }}
+-      BUILD_JOBS: >-
+-        ${{ (needs.configure.outputs.profile != 'release' || vars.KERNEL_RELEASE_SERIAL == 'true' ||
+-            (needs.configure.outputs.host == 'aarch64' && needs.configure.outputs.arch == '3510')) && '16' || '32' }}
+-      TRUSTED_SEED: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'seed' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+-    steps:
+-      - name: Checkout the commit being built
+-        uses: actions/checkout@v6
+-        with:
+-          clean: true
+-          submodules: recursive
+-          persist-credentials: false
+-      - name: Verify preinstalled dependencies and identify the build environment
+-        id: identity
+-        shell: bash
+-        env:
+-          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+-          REQUESTED_OPERATION: ${{ inputs.operation }}
+-        run: |
+-          helper=.github/scripts/third_party_cache_workflow.py
+-          if ! python3 "$helper" prepared; then
+-            if [[ -n "$REQUESTED_OPERATION" ]]; then
+-              echo "::error::A manual cache run requires a matching prepared image."
+-              exit 1
+-            fi
+-            echo "::notice::Falling back to the standard PR wheel job."
+-            exit 0
+-          fi
+-          python3 "$helper" environment
+-          if [[ "$TRUSTED_SEED" == true ]]; then
+-            rm -rf --one-file-system .third-party-ci
+-            mkdir -p .third-party-ci/bundles
+-          fi
+-      - name: Restore compatible units
+-        if: env.TRUSTED_SEED != 'true' && steps.identity.outputs.id != ''
+-        uses: ./.github/actions/restore-third-party
+-        env:
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+-      - name: Build the wheel
+-        if: steps.identity.outputs.id != ''
+-        shell: bash
+-        env:
+-          UV_SYSTEM_PYTHON: 'true'
+-          UV_NO_CACHE: '1'
+-          REQUESTED_OPERATION: ${{ inputs.operation }}
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+-        run: |
+-          command=(python3 setup.py --arch-version "$ARCH_VERSION" --artifact wheel --ops all --jobs "$BUILD_JOBS")
+-          if [[ "$CACHE_PROFILE" == release ]]; then
+-            if [[ "$TRUSTED_SEED" != true && "$BUILD_JOBS" == 32 ]]; then
+-              command+=(--third-party-workers 2 --overlap-native)
+-            fi
+-            command=(bash .github/scripts/release_kernel.sh "${command[@]}")
+-          fi
+-          if [[ "$REQUESTED_OPERATION" == consume ]]; then
+-            set -o pipefail
+-            log="$RUNNER_TEMP/third-party-consume.log"
+-            time -p "${command[@]}" | tee "$log"
+-            python3 .github/scripts/third_party_cache_workflow.py check-hits "$log"
+-          else
+-            time -p "${command[@]}"
+-          fi
+-      - name: Install the wheel produced by this PR build
+-        if: steps.identity.outputs.id != '' && env.CACHE_PROFILE == 'pr'
+-        shell: bash
+-        run: python3 -m pip install output/sgl_kernel_npu-*.whl --no-cache-dir --force-reinstall --no-deps
+-      - name: Generate the candidate lock and export these exact build outputs
+-        id: seed
+-        if: env.TRUSTED_SEED == 'true'
+-        env:
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+-        run: python3 .github/scripts/third_party_cache_workflow.py seed
+-      - name: Publish each candidate bundle
+-        if: env.TRUSTED_SEED == 'true' && steps.seed.outputs.transfer == 'true'
+-        uses: ./.third-party-ci/publish-bundles
+-      - name: Save the candidate lock for later exact restore
+-        if: env.TRUSTED_SEED == 'true' && steps.seed.outputs.lock != ''
+-        uses: ./.github/actions/publish-cache-entry
+-        with:
+-          path: .third-party-ci/artifacts.json
+-          key: sgl-ci-tp-lock-v1-${{ steps.seed.outputs.lock }}
+-      - name: Preserve the candidate lock for review
+-        if: env.TRUSTED_SEED == 'true' && steps.seed.outputs.lock != ''
+-        uses: actions/upload-artifact@v4
+-        with:
+-          name: candidate-lock-${{ inputs.cann_version }}-${{ inputs.npu_hardware }}
+-          path: .third-party-ci/artifacts.json
+-          include-hidden-files: true
+-          if-no-files-found: error
+-      - name: Report the candidate after exact service lookups
+-        if: env.TRUSTED_SEED == 'true' && steps.seed.outputs.lock != ''
+-        shell: bash
+-        env:
+-          CANDIDATE: ${{ steps.seed.outputs.lock }}
+-        run: |
+-          echo "Candidate lock for $CANN_VERSION / $ARCH_VERSION: \`$CANDIDATE\`." >> "$GITHUB_STEP_SUMMARY"
+-          echo "All selected units passed local validation. GitHub reported exact cache keys for all units and the lock. Review the candidate before enabling consumers." >> "$GITHUB_STEP_SUMMARY"
+-      - name: Upload the kernel wheel
+-        id: upload
+-        if: steps.identity.outputs.id != ''
+-        uses: actions/upload-artifact@v4
+-        with:
+-          name: kernel-wheel-${{ inputs.cann_version }}-${{ inputs.npu_hardware }}-${{ github.sha }}
+-          path: output/sgl_kernel_npu-*.whl
+-          if-no-files-found: error
+-          compression-level: 0
+-          retention-days: 3
+-          overwrite: true
+-      - id: result
+-        shell: bash
+-        if: steps.identity.outputs.id != ''
+-        env:
+-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+-          ARTIFACT_NAME: kernel-wheel-${{ inputs.cann_version }}-${{ inputs.npu_hardware }}-${{ github.sha }}
+-        run: |
+-          if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+-            echo "::error::The wheel upload did not return a valid artifact ID."
+-            exit 1
+-          fi
+-          echo "name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+diff --git a/.github/workflows/third-party-refresh-target.yml b/.github/workflows/third-party-refresh-target.yml
+index 67387f7e..e08a6f3a 100644
+--- a/.github/workflows/third-party-refresh-target.yml
++++ b/.github/workflows/third-party-refresh-target.yml
+@@ -6,158 +6,107 @@ on:
+       target:
+         type: string
+         required: true
++      cann:
++        type: string
++        required: true
++      device:
++        type: string
++        required: true
++      host:
++        type: string
++        required: true
++      image_version:
++        type: string
++        required: true
+ 
+ permissions:
+   contents: read
++  actions: read
++
++env:
++  CANN_VERSION: ${{ inputs.cann }}
++  NPU_HARDWARE: ${{ inputs.device }}
++  ARCH_VERSION: ${{ inputs.device == '950' && '3510' || '2201' }}
++  EXPECTED_HOST: ${{ inputs.host }}
++  CACHE_PROFILE: release
++  BUILD_JOBS: >-
++    ${{ (vars.KERNEL_RELEASE_SERIAL == 'true' ||
++        (inputs.host == 'aarch64' && inputs.device == '950')) && '16' || '32' }}
+ 
+ jobs:
+-  configure:
++  build:
+     if: >-
+       github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+-      vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' &&
++      vars.KERNEL_THIRD_PARTY_CACHE_ENABLED == 'true' &&
+       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+-    runs-on: ubuntu-latest
+-    outputs:
+-      image: ${{ steps.select.outputs.image }}
+-      lock: ${{ steps.select.outputs.lock }}
+-      runner: ${{ steps.select.outputs.runner }}
+-      arch: ${{ steps.select.outputs.arch }}
+-      host: ${{ steps.select.outputs.host }}
+-      profile: ${{ steps.select.outputs.profile }}
+-      cann: ${{ steps.select.outputs.cann }}
+-      device: ${{ steps.select.outputs.device }}
+-    steps:
+-      - uses: actions/checkout@v6
+-        with:
+-          sparse-checkout: .github/scripts
+-          persist-credentials: false
+-      - id: select
+-        env:
+-          TARGET: ${{ inputs.target }}
+-          SITE_CONFIG: ${{ vars.KERNEL_THIRD_PARTY_CI }}
+-          ACTIVE_LOCKS: ${{ vars.KERNEL_THIRD_PARTY_ACTIVE_LOCKS }}
+-        run: python3 .github/scripts/third_party_activation.py select
+-
+-  build:
+-    needs: configure
+     cache-mode: write
+-    runs-on: ${{ fromJSON(needs.configure.outputs.runner) }}
+-    container:
+-      image: ${{ needs.configure.outputs.image }}
++    runs-on: &runner [self-hosted, Linux, "${{ inputs.host == 'aarch64' && 'ARM64' || 'X64' }}", cpu]
++    container: &stock
++      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:${{ inputs.image_version }}-${{ inputs.device }}-ubuntu22.04-py3.12
+     timeout-minutes: 360
+     outputs:
+       lock: ${{ steps.increment.outputs.lock }}
+-    env: &target-environment
+-      PINNED_IMAGE: ${{ needs.configure.outputs.image }}
+-      ARCH_VERSION: ${{ needs.configure.outputs.arch }}
+-      EXPECTED_HOST: ${{ needs.configure.outputs.host }}
+-      CACHE_PROFILE: ${{ needs.configure.outputs.profile }}
+-      BUILD_JOBS: >-
+-        ${{ (needs.configure.outputs.profile != 'release' || vars.KERNEL_RELEASE_SERIAL == 'true' ||
+-            (needs.configure.outputs.host == 'aarch64' && needs.configure.outputs.arch == '3510')) && '16' || '32' }}
+-      CANN_VERSION: ${{ needs.configure.outputs.cann }}
+-      NPU_HARDWARE: ${{ needs.configure.outputs.device }}
+     steps:
+       - uses: actions/checkout@v6
+         with:
+           persist-credentials: false
+-          clean: true
+-      - &identity
+-        id: identity
+-        name: Require a prepared image and an empty local cache
++      - &install
++        name: Install the same dependencies as Release
+         shell: bash
+-        env:
+-          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+         run: |
+           test ! -e build/third_party && test ! -L build/third_party || exit 1
+-          python3 .github/scripts/third_party_cache_workflow.py prepared
+-          python3 .github/scripts/third_party_cache_workflow.py environment
+-      - name: Import verified units from the previous lock
+-        uses: ./.github/actions/restore-third-party
+-        env:
+-          APPROVED_LOCK: ${{ needs.configure.outputs.lock }}
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
++          bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
++      - uses: ./.github/actions/restore-third-party
++        id: previous
+       - id: increment
+-        name: Build missing dependencies and export only new objects
++        name: Compile only missing units and export a complete manifest
+         shell: bash
+         env:
+-          APPROVED_LOCK: ${{ needs.configure.outputs.lock }}
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+-          UV_SYSTEM_PYTHON: 'true'
+-          UV_NO_CACHE: '1'
++          APPROVED_LOCK: ${{ steps.previous.outputs.lock }}
++          BUILD_ENV_ID: ${{ steps.previous.outputs.environment }}
+         run: python3 .github/scripts/third_party_cache_workflow.py refresh
+-      - name: Publish only new or repaired bundles
++      - name: Publish new or repaired bundles
+         if: steps.increment.outputs.transfer == 'true'
+         uses: ./.third-party-ci/publish-bundles
+-      - if: steps.increment.outputs.lock != '' && steps.increment.outputs.lock != needs.configure.outputs.lock
++      - if: steps.increment.outputs.lock != ''
+         uses: ./.github/actions/publish-cache-entry
+         with:
+-          key: sgl-ci-tp-lock-v1-${{ steps.increment.outputs.lock }}
++          key: sgl-ci-tp-candidate-v3-${{ steps.increment.outputs.lock }}
+           path: .third-party-ci/artifacts.json
+ 
+   verify:
+-    needs: [configure, build]
+-    if: needs.build.outputs.lock != ''
++    needs: build
++    if: needs.build.outputs.lock != '' && vars.KERNEL_THIRD_PARTY_CACHE_ENABLED == 'true'
+     cache-mode: read
+-    runs-on: ${{ fromJSON(needs.configure.outputs.runner) }}
+-    container:
+-      image: ${{ needs.configure.outputs.image }}
++    runs-on: *runner
++    container: *stock
+     timeout-minutes: 360
+-    outputs:
+-      verified: ${{ steps.smoke.outputs.verified }}
+-    env: *target-environment
+     steps:
+       - uses: actions/checkout@v6
+         with:
+           persist-credentials: false
+-          clean: true
+           submodules: recursive
+-      - *identity
+-      - name: Download the entire candidate in a new job
+-        uses: ./.github/actions/restore-third-party
+-        env:
+-          APPROVED_LOCK: ${{ needs.build.outputs.lock }}
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+-      - name: Require all units to pass the local reader without compiling
+-        shell: bash
+-        env:
+-          APPROVED_LOCK: ${{ needs.build.outputs.lock }}
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+-        run: python3 .github/scripts/third_party_cache_workflow.py verify-restored
+-      - name: Assemble, install and load the wheel using only the restored units
++      - *install
++      - uses: ./.github/actions/restore-third-party
++        id: restored
++        with:
++          candidate: ${{ needs.build.outputs.lock }}
++      - name: Require every hit, then assemble, install and load the wheel
+         id: smoke
++        shell: bash
+         env:
+           APPROVED_LOCK: ${{ needs.build.outputs.lock }}
+-          BUILD_ENV_ID: ${{ steps.identity.outputs.id }}
+-          UV_SYSTEM_PYTHON: 'true'
+-          UV_NO_CACHE: '1'
+-        run: python3 .github/scripts/third_party_cache_workflow.py verify-wheel
+-
+-  promote:
+-    needs: [configure, build, verify]
+-    if: >-
+-      vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' &&
+-      needs.verify.result == 'success' && needs.build.outputs.lock != '' &&
+-      needs.verify.outputs.verified == needs.build.outputs.lock &&
+-      needs.build.outputs.lock != needs.configure.outputs.lock
+-    runs-on: ubuntu-latest
+-    environment: third-party-cache-promotion
+-    concurrency:
+-      group: third-party-cache-promotion
+-      queue: max
+-    steps:
+-      - uses: actions/checkout@v6
+-        with:
+-          ref: main
+-          fetch-depth: 0
+-          persist-credentials: false
+-      - name: Activate only the verified target if the inputs are still current
+-        env:
+-          GH_TOKEN: ${{ secrets.KERNEL_THIRD_PARTY_PROMOTION_TOKEN }}
+-          TARGET: ${{ inputs.target }}
+-          PINNED_IMAGE: ${{ needs.configure.outputs.image }}
+-          PREVIOUS_LOCK: ${{ needs.configure.outputs.lock }}
+-          CANDIDATE_LOCK: ${{ needs.build.outputs.lock }}
++          BUILD_ENV_ID: ${{ steps.restored.outputs.environment }}
+         run: |
+-          test -n "$GH_TOKEN" || { echo "::error::Missing promotion environment token"; exit 1; }
+-          python3 .github/scripts/third_party_activation.py promote
++          python3 .github/scripts/third_party_cache_workflow.py verify-restored
++          python3 .github/scripts/third_party_cache_workflow.py verify-wheel
++          echo "${APPROVED_LOCK#sha256:}  .third-party-ci/artifacts.json" | sha256sum -c -
++      - name: Publish the verified manifest for subsequent workflows
++        if: steps.smoke.outputs.verified == needs.build.outputs.lock && github.ref == 'refs/heads/main'
++        uses: actions/upload-artifact@v4
++        with:
++          name: sgl-ci-tp-verified-v3-${{ inputs.target }}
++          path: .third-party-ci/artifacts.json
++          include-hidden-files: true
++          if-no-files-found: error
++          overwrite: true
+diff --git a/.github/workflows/third-party-refresh.yml b/.github/workflows/third-party-refresh.yml
+index 6c9a7f4c..dbb5d374 100644
+--- a/.github/workflows/third-party-refresh.yml
++++ b/.github/workflows/third-party-refresh.yml
+@@ -1,24 +1,19 @@
+-name: Refresh affected third-party caches
++name: Refresh third-party caches
+ 
+ on:
+   push:
+     branches: [main]
+-    paths:
+-      - 'third_party/profiles/**'
+-      - 'third_party/*/build.py'
+-      - 'python/sgl_kernel_npu/build_tools/third_party.py'
+-      - 'python/sgl_kernel_npu/build_tools/cann.py'
+-      - 'scripts/third_party_ci_cache.py'
+-      - '.github/scripts/third_party_cache_workflow.py'
+-      - '.github/scripts/release_kernel.sh'
+   workflow_dispatch:
+ 
+ permissions:
+   contents: read
++  actions: read
+ 
+ jobs:
+   plan:
+-    if: github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' && vars.KERNEL_THIRD_PARTY_CACHE_DISABLED != 'true' && vars.KERNEL_THIRD_PARTY_CI != ''
++    if: >-
++      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
++      vars.KERNEL_THIRD_PARTY_CACHE_ENABLED == 'true'
+     runs-on: ubuntu-latest
+     outputs:
+       matrix: ${{ steps.targets.outputs.matrix }}
+@@ -30,11 +25,12 @@ jobs:
+           persist-credentials: false
+       - id: targets
+         env:
+-          SITE_CONFIG: ${{ vars.KERNEL_THIRD_PARTY_CI }}
+-          ACTIVE_LOCKS: ${{ vars.KERNEL_THIRD_PARTY_ACTIVE_LOCKS }}
++          GITHUB_TOKEN: ${{ github.token }}
+           EVENT_BEFORE: ${{ github.event.before }}
+           EVENT_AFTER: ${{ github.sha }}
+-        run: python3 .github/scripts/third_party_refresh_targets.py
++        run: |
++          yq -o=json '.jobs.build-and-release.strategy.matrix' .github/workflows/build_and_release.yml |
++            python3 .github/scripts/third_party_refresh_targets.py
+ 
+   refresh:
+     needs: plan
+@@ -50,3 +46,7 @@ jobs:
+     uses: ./.github/workflows/third-party-refresh-target.yml
+     with:
+       target: ${{ matrix.target }}
++      cann: ${{ matrix.cann }}
++      device: ${{ matrix.device }}
++      host: ${{ matrix.host }}
++      image_version: ${{ matrix.image_version }}
+diff --git a/README.md b/README.md
+index f3dc7566..be2b7bf6 100644
+--- a/README.md
++++ b/README.md
+@@ -35,7 +35,9 @@ python3 setup.py --arch-version 2201 -j 16 --third-party-workers 2 --overlap-nat
+ 
+ This example runs up to three builds at once, **each with its own `-j 16` setting**. On hosts with limited memory, omit both options.
+ 
+-For repeat builds, keep `build/third_party/`. `setup.py` automatically reuses matching, verified third-party artifacts and prints `Third-party cache hit` for each match. `--make-clean` preserves this directory. Shared caching through GitHub Actions is configured separately in CI.
++For repeat builds, keep `build/third_party/`. `setup.py` automatically reuses matching, verified third-party artifacts and prints `Third-party cache hit` for each match. `--make-clean` preserves this directory.
++
++GitHub Actions sharing is off by default. Set the repository variable `KERNEL_THIRD_PARTY_CACHE_ENABLED=true` to let the next push to `main` populate the cache. The refresh workflow verifies a wheel before ordinary PR builds and releases can reuse those units. Missing or incompatible units build from source. Set the variable to `false` to disable sharing.
+ 
+ ## Other packages in this repository
+ 
+diff --git a/README_zh.md b/README_zh.md
+index 11d7e2d1..663192ea 100644
+--- a/README_zh.md
++++ b/README_zh.md
+@@ -35,7 +35,9 @@ python3 setup.py --arch-version 2201 -j 16 --third-party-workers 2 --overlap-nat
+ 
+ 上例最多同时运行三个构建任务，**每个任务都使用 `-j 16`**。内存有限时，建议省略这两个选项，沿用默认构建顺序。
+ 
+-重复构建时，保留 `build/third_party/` 即可。`setup.py` 会自动复用构建配置匹配且校验通过的第三方产物，每命中一项就打印 `Third-party cache hit`。`--make-clean` 会保留这个目录。GitHub Actions 共享缓存由 CI 单独配置。
++重复构建时，保留 `build/third_party/` 即可。`setup.py` 会自动复用构建配置匹配且校验通过的第三方产物，每命中一项就打印 `Third-party cache hit`。`--make-clean` 会保留这个目录。
++
++GitHub Actions 共享缓存默认关闭。维护者将仓库变量 `KERNEL_THIRD_PARTY_CACHE_ENABLED` 设为 `true` 后，下一次推送到 `main` 时自动生成缓存。更新任务会读回产物、组装并验证 wheel，验证通过后普通 PR 构建和正式发布就能复用。缺失或不兼容的单元会从源码补编。将变量改为 `false` 即可关闭共享。
+ 
+ ## 仓库内的其他独立包
+ 
+diff --git a/scripts/prepare_kernel_tests.sh b/scripts/prepare_kernel_tests.sh
+index 1089fe9a..d246bc17 100755
+--- a/scripts/prepare_kernel_tests.sh
++++ b/scripts/prepare_kernel_tests.sh
+@@ -1,19 +1,22 @@
+ #!/bin/bash
+ set -e
+ 
+-if [[ -n "${GITHUB_WORKSPACE:-}" ]]; then
++if [[ -n "${GITHUB_WORKSPACE:-}" && "${1:-}" != --build-only ]]; then
+     git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+ fi
+ 
+ cd "${GITHUB_WORKSPACE}"
+ 
+ WHEEL_PATH=""
++BUILD_ONLY=false
+ DEPENDENCIES_ONLY=false
+ if [[ $# -eq 1 && "$1" == --dependencies-only ]]; then
+     DEPENDENCIES_ONLY=true
++elif [[ $# -eq 1 && "$1" == --build-only ]]; then
++    BUILD_ONLY=true
+ elif [[ $# -gt 0 ]]; then
+     if [[ $# -ne 2 || "$1" != --wheel ]]; then
+-        echo "Usage: $0 [--wheel PATH | --dependencies-only]" >&2
++        echo "Usage: $0 [--wheel PATH | --dependencies-only | --build-only]" >&2
+         exit 2
+     fi
+     WHEEL_PATH="$2"
+@@ -26,6 +29,8 @@ fi
+ export UV_SYSTEM_PYTHON=true
+ export UV_NO_CACHE=1
+ 
++# CI can restore third-party units between dependency installation and setup.py.
++if [[ "$BUILD_ONLY" != true ]]; then
+ # --- Step 1: Install test and build dependencies ---
+ 
+ # Install Triton-Ascend (CANN-customized triton with triton.language.extra.cann).
+@@ -138,6 +143,8 @@ echo "Optional TileLang runtime status: ${TILELANG_STATUS}"
+ # Install other test dependencies
+ uv pip install expecttest einops pytest packaging ninja
+ 
++fi
++
+ if [[ "$DEPENDENCIES_ONLY" == true ]]; then
+     exit 0
+ fi
+diff --git a/scripts/third_party_ci_cache.py b/scripts/third_party_ci_cache.py
+index 8c7bc8fd..db09be13 100755
+--- a/scripts/third_party_ci_cache.py
++++ b/scripts/third_party_ci_cache.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Transfer verified third-party units between trusted CI jobs (opt-in).
++"""Transfer verified third-party units between CI jobs.
+ 
+ The publisher must attest the build's actual environment and dependency snapshot.
+ An ID supplied after the fact does not measure or lock dependencies. Only trusted
+@@ -46,8 +46,8 @@ def identity(value):
+     return "sha256:" + text
+ 
+ 
+-def portable_recipe(config):
+-    """Mask only known job counts in a copy. Real command arguments are strings."""
++def portable_recipe(config, *, producer=False):
++    """Normalize only known scheduling and interpreter arguments."""
+     commands = list(config["commands"])
+     require(
+         all(
+@@ -82,11 +82,25 @@ def portable_recipe(config):
+         ]
+         if type(jobs) is int and jobs > 0 and commands[1] == [*build, str(jobs)]:
+             commands[1] = [*build, None]
++            # Recipes expands sys.executable in two places. Only the producer
++            # record can have a different Python path from the current runner.
++            if len(commands) == 3 and commands[2]:
++                python = commands[2][0]
++                if (
++                    (producer or python == sys.executable)
++                    and PurePosixPath(python).is_absolute()
++                    and commands[0][:1] == ["cmake"]
++                    and commands[0][-1] == "-DPython3_EXECUTABLE=" + python
++                    and commands[2][1:3]
++                    == ["ops/ascendc/torch_ops_extension/sgl_setup.py", "bdist_wheel"]
++                ):
++                    commands[0] = [*commands[0][:-1], "-DPython3_EXECUTABLE={python}"]
++                    commands[2] = ["{python}", *commands[2][1:]]
+             return dict(config, commands=commands, jobs=None)
+     return config
+ 
+ 
+-def portable_inputs(details, builder):
++def portable_inputs(details, builder, *, producer=False):
+     """Keep local v1 inputs intact while matching shared recipes across checkouts."""
+     names = (
+         "python/sgl_kernel_npu/build_tools/third_party.py",
+@@ -107,7 +121,26 @@ def portable_inputs(details, builder):
+         roots.add(path[: -len(name)])
+         normalized[name] = scripts[path]
+     require(len(roots) == 1, "producer scripts span multiple checkouts")
+-    return dict(details, scripts=normalized, config=portable_recipe(details["config"]))
++    # Keep the SDK's build metadata, selected tool versions and compiler flags.
++    # CI supplies the actual toolchain and runtime libraries. selection() adds
++    # Python SOABI and libc. Local v1 records still use exact input values.
++    env = details["environment"]
++    sdk = PurePosixPath(env["ASCEND_HOME_PATH"])
++    return dict(
++        schema=details["schema"],
++        config=portable_recipe(details["config"], producer=producer),
++        scripts=normalized,
++        machine=details["machine"],
++        sdk={
++            str(PurePosixPath(k).relative_to(sdk)): v for k, v in details["sdk"].items()
++        },
++        packages={k: details["packages"][k] for k in ("torch", "torch_npu")},
++        tools={
++            "cmake": details["tools"]["cmake"],
++            "cxx": details["tools"][env["CXX"] or "c++"],
++        },
++        flags={k: env[k] for k in ("CFLAGS", "CXXFLAGS", "LDFLAGS")},
++    )
+ 
+ 
+ def file_mode(path):
+@@ -224,10 +257,8 @@ def check_record(record, item, key_inputs):
+         isinstance(record, dict) and digest(record["inputs"]) == record["fingerprint"],
+         "invalid producer v1 fingerprint",
+     )
+-    require(
+-        portable_inputs(record["inputs"], item["builder"]) == key_inputs,
+-        "producer inputs differ from this build",
+-    )
++    producer = portable_inputs(record["inputs"], item["builder"], producer=True)
++    require(producer == key_inputs, "producer inputs differ from this build")
+     return layout(record, item)
+ 
+ 
+@@ -330,7 +361,7 @@ def envelope(path, identity_fields, unit, normalized):
+ 
+ 
+ def read_local(local, fp, item, normalized):
+-    path = local / "cache" / (fp + ".json")
++    path = directories(local, ("cache",)) / (fp + ".json")
+     record = read_record(path)
+     require(record["fingerprint"] == fp, "wrong v1 record filename")
+     files = check_record(record, item, normalized)
+@@ -338,26 +369,6 @@ def read_local(local, fp, item, normalized):
+     return record, files, path
+ 
+ 
+-def source_record(local, item, fp, normalized):
+-    index = directories(local, ("cache",))
+-    candidate = index / (fp + ".json")
+-    if not os.path.lexists(candidate):
+-        # Preserved v1 records can carry a producer checkout's absolute script paths.
+-        found = []
+-        for p in index.glob("*.json"):
+-            if re.fullmatch(r"[0-9a-f]{64}", p.stem):
+-                try:
+-                    r = read_record(p)
+-                    if r["fingerprint"] == p.stem:
+-                        check_record(r, item, normalized)
+-                        found.append(p)
+-                except ERRORS:
+-                    continue
+-        require(len(found) == 1, "expected exactly one matching local v1 record")
+-        candidate = found[0]
+-    return read_local(local, candidate.stem, item, normalized)
+-
+-
+ def export_unit(store, local, item, fp, identity_fields, key, normalized, lock_id):
+     target = store / key
+ 
+@@ -375,7 +386,7 @@ def export_unit(store, local, item, fp, identity_fields, key, normalized, lock_i
+     directories(store, create=True)
+     if os.path.lexists(target):
+         return existing()
+-    local_record, local_files, source_path = source_record(local, item, fp, normalized)
++    local_record, local_files, source_path = read_local(local, fp, item, normalized)
+     verify(source_path, local_record, local, item)
+     validate_content(local, local_record, local_files, identity_fields)
+     origin = local_record.get("ci_cache")
+@@ -531,7 +542,7 @@ def miss_reason(trusted, selector):
+             ("cann_version", "arch_version", "machine"),
+             "CANN, target or host CPU changed",
+         ),
+-        (("environment_id",), "image, installed packages or Torch ABI changed"),
++        (("environment_id",), "toolchain, runtime libraries or Torch ABI changed"),
+         (("recipe_sha256",), "recipe, build arguments or scripts changed"),
+         (
+             ("portable_inputs_sha256",),
+@@ -602,7 +613,7 @@ def main():
+     abi = dict(
+         python_soabi=sysconfig.get_config_var("SOABI"), libc=list(platform.libc_ver())
+     )
+-    rows, seeds = [], []
++    rows, seeds, bundle_keys = [], [], []
+     environment = None
+     for item in plan:
+         fp, details = tp.build_fingerprint(item)
+@@ -614,23 +625,30 @@ def main():
+         )
+         environment = current
+         if a.action == "lock":
+-            record, files, source_path = source_record(local, item, fp, normalized)
++            record, files, source_path = read_local(local, fp, item, normalized)
+             verify(source_path, record, local, item)
+-            seeds.append(
+-                dict(selector, content_sha256=content_id(local, record, files))
++            entry = dict(selector, content_sha256=content_id(local, record, files))
++        else:
++            entry = (
++                trusted.get(digest(selector))
++                if environment == approved_environment
++                else None
+             )
+-            continue
+-        entry = (
+-            trusted.get(digest(selector))
+-            if environment == approved_environment
+-            else None
+-        )
+         identity_fields = dict(
+             format=SCHEMA, environment=a.environment_id, locked_unit=entry, **abi
+         )
+         key = (
+             digest(dict(identity=identity_fields, inputs=normalized)) if entry else None
+         )
++        if a.action == "lock":
++            if "ci_cache" in record:
++                require(
++                    record["ci_cache"]["key"] == key,
++                    "refusing to relabel a restored dependency or environment",
++                )
++            seeds.append(entry)
++            bundle_keys.append(key)
++            continue
+         row = dict(
+             name=item["name"],
+             local_fingerprint=fp,
+@@ -664,7 +682,7 @@ def main():
+         except ERRORS as exc:
+             reason = miss_reason(trusted, selector) if entry is None else str(exc)
+             if approved_environment is None:
+-                reason = "legacy recipe lock lacks build_environment_sha256; run a manual seed"
++                reason = "legacy lock lacks build_environment_sha256"
+             row.update(status="miss", reason=reason)
+         rows.append(row)
+     if a.action == "lock":
+@@ -672,7 +690,12 @@ def main():
+         with tempfile.TemporaryDirectory(dir=a.artifact_lock.parent) as tmp:
+             scratch = Path(tmp) / "seed.json"
+             lock = dict(
+-                schema=SCHEMA, build_environment_sha256=environment, units=seeds
++                schema=SCHEMA,
++                build_environment_sha256=environment,
++                units=seeds,
++                # A hosted planner can spot evictions without a CANN install.
++                # The consumer always re-derives keys from its own build plan.
++                bundle_keys=bundle_keys,
+             )
+             write_json(scratch, lock)
+             lock_id = "sha256:" + hashlib.sha256(scratch.read_bytes()).hexdigest()
+diff --git a/tests/python/build_framework/test_third_party_activation.py b/tests/python/build_framework/test_third_party_activation.py
+index eb490bea..faace7be 100644
+--- a/tests/python/build_framework/test_third_party_activation.py
++++ b/tests/python/build_framework/test_third_party_activation.py
+@@ -1,6 +1,7 @@
+-"""Exercise cache target activation without repository credentials or a runner."""
++"""Check trusted manifest selection and target planning without network access."""
+ 
+ import importlib
++import io
+ import json
+ import os
+ import subprocess
+@@ -16,209 +17,175 @@ with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+     planner = importlib.import_module("third_party_refresh_targets")
+ 
+ TARGET = "9.2.0-950-x86_64"
+-PR = "9.2.0-950"
+-SEED = "sha256:" + "1" * 64
+-LOCK = "sha256:" + "2" * 64
+-OTHER = "sha256:" + "3" * 64
+-IMAGE = "registry/name@" + "sha256:" + "a" * 64
++BEFORE = "a" * 40
+ SOURCE = "b" * 40
+ 
+ 
+ class ActivationTest(unittest.TestCase):
+     def setUp(self):
+-        self.targets = {
+-            name: dict(image=IMAGE, lock=SEED, auto_refresh=True)
+-            for name in (TARGET, PR)
+-        }
+-        self.active = activation.updated_map(
+-            self.targets, {}, TARGET, IMAGE, SEED, LOCK, SOURCE
++        self.source = dict(
++            id=2,
++            repository_id=1,
++            head_repository_id=1,
++            head_branch="main",
++            head_sha=SOURCE,
++        )
++        self.artifact = dict(
++            id=20,
++            name="sgl-ci-tp-verified-v3-" + TARGET,
++            expired=False,
++            workflow_run=self.source,
+         )
++        self.artifacts = [self.artifact]
++        self.responses = {
++            f"actions/artifacts?name={self.artifact['name']}&per_page=100": {
++                "artifacts": self.artifacts
++            },
++            "actions/runs/2": dict(
++                self.source,
++                path=".github/workflows/third-party-refresh.yml",
++                event="push",
++            ),
++            "branches/main": {"commit": {"sha": SOURCE}},
++        }
++        env = patch.dict(os.environ, TARGET=TARGET, GITHUB_REPOSITORY_ID="1")
++        env.start()
++        self.addCleanup(env.stop)
++        api = patch.object(activation, "api", side_effect=self.responses.__getitem__)
++        api.start()
++        self.addCleanup(api.stop)
++
++    def test_newest_run_then_newest_artifact_within_that_run(self):
++        older = dict(self.artifact, id=90, workflow_run=dict(self.source, id=1))
++        latest = dict(self.artifact, id=21)
++        self.artifacts.extend([older, latest])
++        with tempfile.TemporaryDirectory() as tmp:
++            path = Path(tmp) / "outputs"
++            with patch.dict(os.environ, GITHUB_OUTPUT=str(path)):
++                activation.main()
++            self.assertEqual(path.read_text(), "run_id=2\nartifact_id=21\n")
+ 
+-    def test_manual_control_and_stale_overrides(self):
+-        for change in (
+-            dict(auto_refresh=False),
+-            dict(auto_refresh="true"),
+-            dict(image="other@" + SEED),
+-            dict(lock=OTHER),
+-            dict(lock=""),
+-        ):
+-            changed = {TARGET: dict(self.targets[TARGET], **change)}
+-            self.assertEqual(
+-                activation.active_targets(changed, json.dumps(self.active)), changed
+-            )
++    def test_missing_expired_or_untrusted_artifacts(self):
+         for invalid in (
+-            "bad",
+-            "null",
+-            "[]",
+-            json.dumps({TARGET: {"image": IMAGE, "seed": SEED, "lock": "bad"}}),
++            [],
++            [dict(self.artifact, expired=True)],
++            [dict(self.artifact, name=self.artifact["name"] + "-extra")],
++            [dict(self.artifact, workflow_run=None)],
++            [dict(self.artifact, workflow_run=dict(self.source, head_repository_id=8))],
++            [dict(self.artifact, workflow_run=dict(self.source, repository_id=8))],
++            [dict(self.artifact, workflow_run=dict(self.source, head_branch="other"))],
+         ):
+-            self.assertEqual(
+-                activation.active_targets(self.targets, invalid), self.targets
+-            )
+-        current = activation.active_targets(self.targets, json.dumps(self.active))
+-        self.assertEqual(current[TARGET]["lock"], LOCK)
+-        self.assertEqual(current[PR]["lock"], SEED)
+-        self.assertEqual(self.targets[TARGET]["lock"], SEED)
+-
+-    def test_stale_run_cannot_replace_a_new_lock(self):
+-        for image, previous, candidate in (
+-            (IMAGE, SEED, OTHER),
+-            ("other@" + SEED, LOCK, OTHER),
+-            (IMAGE, LOCK, "invalid"),
++            with self.subTest(invalid=invalid):
++                self.artifacts[:] = invalid
++                self.assertIsNone(activation.latest(TARGET))
++
++    def test_reject_untrusted_workflow_run(self):
++        run = self.responses["actions/runs/2"]
++        for change in (
++            dict(event="pull_request"),
++            dict(event="pull_request_target"),
++            dict(path=".github/workflows/other.yml"),
++            dict(head_branch="topic"),
++            dict(head_sha="d" * 40),
++            dict(id=3),
+         ):
+-            with self.assertRaises(ValueError):
+-                activation.updated_map(
+-                    self.targets,
+-                    self.active,
+-                    TARGET,
+-                    image,
+-                    previous,
+-                    candidate,
+-                    SOURCE,
+-                )
+-        result = activation.updated_map(
+-            self.targets, self.active, PR, IMAGE, SEED, OTHER, SOURCE
+-        )
+-        self.assertEqual(result[TARGET], self.active[TARGET])
+-        self.assertEqual(result[PR]["previous"], SEED)
++            with self.subTest(change=change), patch.dict(run, change):
++                self.assertIsNone(activation.latest(TARGET))
++
++    def test_dispatch_must_have_a_revision_on_main(self):
++        self.responses["actions/runs/2"]["event"] = "workflow_dispatch"
++        head = "c" * 40
++        self.responses["branches/main"]["commit"]["sha"] = head
++        compare = f"compare/{SOURCE}...{head}?per_page=1&page=2"
++        self.responses[compare] = {"merge_base_commit": {"sha": "e" * 40}}
++        self.assertIsNone(activation.latest(TARGET))
++        self.responses[compare] = {"merge_base_commit": {"sha": SOURCE}}
++        self.assertEqual(activation.latest(TARGET), (2, 20))
++
++
++class RefreshTest(unittest.TestCase):
++    matrix = {
++        "arch": ["x86_64", "aarch64"],
++        "npu_hardware": ["a3", "950"],
++        "cann_version": ["9.3.0", "9.2.0"],
++        "include": [
++            dict(cann_version="9.3.0", image_version="9.3.0.P250"),
++            dict(cann_version="9.2.0", image_version="9.2.0"),
++            dict(arch="x86_64", runner_arch="X64"),
++            dict(arch="aarch64", runner_arch="ARM64"),
++        ],
++    }
+ 
+-    def invoke(self, script, action, **env):
+-        with tempfile.TemporaryDirectory() as tmp:
+-            path = Path(tmp) / "output"
+-            path.touch()
+-            result = subprocess.run(
+-                [sys.executable, "-B", str(SCRIPTS / script), action],
+-                text=True,
+-                capture_output=True,
+-                env=dict(
+-                    os.environ,
+-                    GITHUB_OUTPUT=str(path),
+-                    SITE_CONFIG=json.dumps(self.targets),
+-                    ACTIVE_LOCKS=json.dumps(self.active),
+-                    **env,
+-                ),
+-            )
+-            self.assertEqual(result.returncode, 0, result.stderr)
+-            return dict(line.split("=", 1) for line in path.read_text().splitlines())
++    def setUp(self):
++        self.targets = planner.targets(self.matrix)
++
++    def test_release_targets_use_their_versioned_image(self):
++        self.assertEqual(len(self.targets), 8)
++        for target, row in self.targets.items():
++            image = "9.3.0.P250" if row["cann"] == "9.3.0" else "9.2.0"
++            self.assertEqual(row["image_version"], image)
++            self.assertEqual(target, row["target"])
++            self.assertEqual(target, f"{row['cann']}-{row['device']}-{row['host']}")
++
++    def plan(self, missing=()):
++        outputs = {}
++        with (
++            patch.dict(os.environ, EVENT_BEFORE=BEFORE, EVENT_AFTER=SOURCE),
++            patch.object(sys, "stdin", io.StringIO(json.dumps(self.matrix))),
++            patch.object(
++                planner, "needs_repair", side_effect=lambda name: name in missing
++            ),
++            patch.object(planner, "output", side_effect=outputs.__setitem__),
++        ):
++            planner.main()
++        rows = json.loads(outputs["matrix"])["include"]
++        self.assertEqual(outputs["has_targets"], "true" if rows else "false")
++        return [row["target"] for row in rows]
++
++    def test_manifest_can_outlive_cached_bundles(self):
++        data = io.BytesIO()
++        with planner.ZipFile(data, "w") as archive:
++            archive.writestr("artifacts.json", json.dumps({"bundle_keys": ["a", "b"]}))
++        with (
++            patch.object(planner, "latest", return_value=(2, 20)) as latest,
++            patch.object(planner, "api", return_value=data.getvalue()),
++            patch.object(planner, "available_bundles", return_value={"a"}) as keys,
++        ):
++            self.assertTrue(planner.needs_repair(TARGET))
++            keys.return_value = {"a", "b"}
++            self.assertFalse(planner.needs_repair(TARGET))
++            latest.return_value = None
++            self.assertTrue(planner.needs_repair(TARGET))
++
++    def test_unrelated_push_bootstraps_only_missing_targets(self):
++        with patch.object(planner, "git", return_value=b"README.md\0"):
++            self.assertCountEqual(self.plan(self.targets), self.targets)
++            self.assertEqual(self.plan({TARGET}), [TARGET])
++            self.assertEqual(self.plan(), [])
+ 
+     def test_profile_change_selects_both_consumers_of_the_affected_target(self):
+         path = b"third_party/profiles/cann-9.2.0/ops_transformer_dsv4.json"
+-        before = "a" * 40
+-        targets = [PR, TARGET, "9.2.0-a3", "9.3.0-950-x86_64"]
+ 
+         def snapshot(command, *args):
+             if command in ("diff", "ls-tree"):
+                 return path + b"\0"
+             if command == "cat-file" and args[0] == "blob":
+-                ops = ["old"] if args[1].startswith(before) else ["new"]
++                ops = ["old"] if args[1].startswith(BEFORE) else ["new"]
+                 return json.dumps(
+                     {"ops": {"arch22": ["unchanged"], "arch35": ops}}
+                 ).encode()
+-            self.assertEqual((command, *args), ("cat-file", "-e", before + "^{commit}"))
++            self.assertEqual((command, *args), ("cat-file", "-e", BEFORE + "^{commit}"))
+ 
+         with patch.object(planner, "git", side_effect=snapshot):
+-            self.assertEqual(planner.affected(targets, before, SOURCE), [PR, TARGET])
+-
+-    def test_pr_and_release_use_their_own_active_locks(self):
+-        config = self.invoke("third_party_activation.py", "select", TARGET=TARGET)
+-        self.assertEqual(config["lock"], LOCK)
+-        self.assertEqual(config["profile"], "release")
+-        self.assertEqual(config["device"], "950")
+-        self.assertEqual(config["cann"], "9.2.0")
+-        self.assertEqual(config["arch"], "3510")
+-        release = self.invoke("third_party_cache_workflow.py", "release-targets")
+-        self.assertEqual(
+-            json.loads(release["targets"]), {TARGET: {"image": IMAGE, "lock": LOCK}}
+-        )
+-        self.active = activation.updated_map(
+-            self.targets, self.active, PR, IMAGE, SEED, OTHER, SOURCE
+-        )
+-        pr = self.invoke(
+-            "third_party_cache_workflow.py",
+-            "configure",
+-            CANN_VERSION="9.2.0",
+-            NPU_HARDWARE="950",
+-            RELEASE_ARCH="pr",
+-            REQUESTED_OPERATION="",
+-        )
+-        self.assertEqual(pr["lock"], OTHER)
+-        self.assertEqual(pr["profile"], "pr")
+-
+-    def test_publisher_needs_current_main_and_current_settings(self):
+-        env = dict(
+-            GITHUB_REF="refs/heads/main",
+-            GITHUB_SHA=SOURCE,
+-            PINNED_IMAGE=IMAGE,
+-            PREVIOUS_LOCK=LOCK,
+-            CANDIDATE_LOCK=OTHER,
+-        )
+-        store = {activation.CONFIG: self.targets, activation.ACTIVE: self.active}
+-        writes = []
+-
+-        def variable(name, data=None):
+-            if data is not None:
+-                writes.append(name)
+-                store[name] = data
+-            return store[name]
++            self.assertCountEqual(self.plan(), ["9.2.0-950-aarch64", TARGET])
+ 
+-        with (
+-            patch.dict(os.environ, env),
+-            patch.object(planner, "git", return_value=SOURCE.encode()),
+-            patch.object(planner, "affected", return_value=[TARGET]) as affected,
+-            patch.object(activation, "variable", side_effect=variable),
+-            patch.object(activation, "cache_disabled", return_value=True) as disabled,
+-        ):
+-            with self.assertRaisesRegex(ValueError, "changed on main"):
+-                activation.promote(TARGET)
+-            affected.return_value = []
+-            with patch.dict(os.environ, GITHUB_REF="refs/pull/1/merge"):
+-                with self.assertRaisesRegex(ValueError, "Only main"):
+-                    activation.promote(TARGET)
+-            with patch.dict(os.environ, PREVIOUS_LOCK=SEED):
+-                with self.assertRaisesRegex(ValueError, "stale"):
+-                    activation.promote(TARGET)
+-            activation.promote(TARGET)
+-            disabled.assert_called_once()
+-            self.assertEqual(writes, [])
+-            disabled.return_value = False
+-            activation.promote(TARGET)
+-            self.assertEqual(writes, [activation.ACTIVE])
+-            self.assertEqual(store[activation.ACTIVE][TARGET]["lock"], OTHER)
+-            self.assertEqual(store[activation.CONFIG][TARGET]["lock"], SEED)
+-
+-    def test_final_stop_switch_and_unavailable_api(self):
+-        with (
+-            patch.dict(os.environ, GITHUB_REPOSITORY="owner/repo"),
+-            patch.object(subprocess, "check_output") as read,
+-        ):
+-            for value, expected in [("", False), ("false", False), ("TRUE\n", True)]:
+-                read.return_value = value
+-                self.assertEqual(activation.cache_disabled(), expected)
+-            self.assertIn("--paginate", read.call_args.args[0])
+-            read.side_effect = subprocess.CalledProcessError(1, "gh")
+-            with self.assertRaises(subprocess.CalledProcessError):
+-                activation.cache_disabled()
+-
+-    def test_api_updates_only_named_variable_using_stdin(self):
+-        with (
+-            patch.dict(os.environ, GITHUB_REPOSITORY="owner/repo"),
+-            patch.object(subprocess, "run") as run,
+-        ):
+-            activation.variable(activation.ACTIVE, self.active)
+-            self.assertEqual(
+-                run.call_args.args[0],
+-                [
+-                    "gh",
+-                    "api",
+-                    "repos/owner/repo/actions/variables/" + activation.ACTIVE,
+-                    "--method",
+-                    "PATCH",
+-                    "--input",
+-                    "-",
+-                ],
+-            )
+-            payload = json.loads(run.call_args.kwargs["input"])
+-            self.assertEqual(json.loads(payload["value"]), self.active)
++    def test_missing_history_checks_all_but_invalid_revisions_are_rejected(self):
++        names = sorted(self.targets)
++        error = subprocess.CalledProcessError(1, "git")
++        with patch.object(planner, "git", side_effect=error), patch("builtins.print"):
++            self.assertEqual(planner.affected(names, BEFORE, SOURCE), names)
++            with self.assertRaises(ValueError):
++                planner.affected(names, "--invalid", SOURCE)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/python/build_framework/test_third_party_ci_cache.py b/tests/python/build_framework/test_third_party_ci_cache.py
+index 7be1d3dd..63e26e59 100644
+--- a/tests/python/build_framework/test_third_party_ci_cache.py
++++ b/tests/python/build_framework/test_third_party_ci_cache.py
+@@ -1,4 +1,4 @@
+-"""Exercise the opt-in cache CLI without a CANN compiler, device or external store."""
++"""Exercise the shared cache CLI without a CANN compiler, device or external store."""
+ 
+ import contextlib
+ import hashlib
+@@ -23,7 +23,7 @@ TEST_FILE = Path(__file__).resolve()
+ SCRIPT = Path("scripts/third_party_ci_cache.py")
+ REGULAR = "sgl_ops_transformer"
+ EXPERIMENTAL = "sgl_ops_transformer_experimental"
+-IMAGE = "sha256:" + "1" * 64
++ENV_ID = "sha256:" + "1" * 64
+ OTHER = "sha256:" + "3" * 64
+ 
+ 
+@@ -146,7 +146,7 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+         *extra,
+         arch="2201",
+         jobs=16,
+-        image=IMAGE,
++        env_id=ENV_ID,
+         lock_id=None,
+         expected_error=None,
+     ):
+@@ -156,7 +156,7 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+             "--jobs",
+             str(jobs),
+             "--environment-id",
+-            image,
++            env_id,
+             "--dependency-lock-id",
+             lock_id or self.lock_id(),
+             "--artifact-lock",
+@@ -209,7 +209,7 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+             "--jobs",
+             str(jobs),
+             "--environment-id",
+-            IMAGE,
++            ENV_ID,
+             "--artifact-lock",
+             str(self.lock),
+             *select,
+@@ -233,7 +233,7 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+                     )
+                     self.assertNotIn(unit["key"], all_keys)
+                     all_keys.add(unit["key"])
+-        for change in ({"arch": "2201"}, {"arch": "3510", "image": OTHER}):
++        for change in ({"arch": "2201"}, {"arch": "3510", "env_id": OTHER}):
+             with self.subTest(change=change):
+                 seen = self.cli(self.consumer, "keys", jobs=32, **change)[REGULAR]
+                 self.assertEqual(seen["status"], "miss")
+@@ -279,6 +279,70 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+                         (original / path).read_bytes(), (self.store / path).read_bytes()
+                     )
+ 
++    def test_shared_restore_ignores_install_paths_and_packaging_tools(self):
++        write(self.sdk / "version.cfg", "version=9.2.0\n")
++        target = dict(arch="3510", jobs=16)
++        planned = self.seed_and_lock(**target)
++        self.cli(self.producer, "export", **target)
++        moved = shutil.copytree(self.sdk, self.base / "relocated-sdk")
++        python = self.base / "python3"
++        python.symlink_to(sys.executable)
++        packages = self.base / "packages"
++
++        def package(name):
++            path = packages / f"{name}-9999.dist-info/METADATA"
++            write(path, f"Name: {name}\nVersion: 9999\n")
++
++        package("wheel")
++        package("setuptools")
++        self.environment.update(
++            ASCEND_HOME_PATH=str(moved),
++            PATH=os.environ["PATH"] + os.pathsep + "/unused",
++            PYTHONPATH=str(packages),
++        )
++        with mock.patch.object(sys, "executable", str(python)):
++            restored = self.cli(self.consumer, "restore", **target)
++            self.assertEqual(set(restored), planned)
++            self.assertTrue(all(u["status"] == "restored" for u in restored.values()))
++            self.assertTrue(all(self.native(self.consumer, "read", **target).values()))
++            old_id = self.lock_id()
++            self.make_lock(self.consumer, **target)
++            self.assertEqual(self.lock_id(), old_id)
++
++        # The local v1 fingerprint still refers to the exact interpreter path.
++        current = self.native(self.consumer, "read", **target)
++        self.assertFalse(current["sgl_cann_recipes_infer"])
++
++        # Same release number, different CANN build.
++        metadata = moved / "compiler/version.info"
++        write(metadata, "build=changed")
++        keys = self.cli(self.consumer, "keys", **target)
++        self.assertTrue(all(u["status"] == "miss" for u in keys.values()))
++        metadata.unlink()
++        package("torch_npu")
++        keys = self.cli(self.consumer, "keys", **target)
++        self.assertTrue(all(u["status"] == "miss" for u in keys.values()))
++
++    def test_publisher_requires_an_exact_local_record(self):
++        self.seed_and_lock(REGULAR)
++        # Same shared key, but no local build or verified restore in this checkout.
++        shutil.copytree(self.producer / "build", self.consumer / "build", symlinks=True)
++        row = self.cli(self.consumer, "export", "--unit", REGULAR)[REGULAR]
++        self.assertEqual(row["status"], "miss")
++        self.assertIn("key", row)
++        self.assertFalse((self.store / row["key"]).exists())
++
++        self.cli(self.producer, "export")
++        self.cli(self.consumer, "restore")
++        self.cli(
++            self.consumer,
++            "lock",
++            "--unit",
++            REGULAR,
++            env_id=OTHER,
++            expected_error="refusing to relabel",
++        )
++
+     def test_non_scheduling_arguments_still_change_the_key(self):
+         write(self.sdk / "version.cfg", "version=9.2.0\n")
+         self.seed_and_lock(arch="3510")
+@@ -297,6 +361,11 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+             self.assertEqual(units[name]["status"], "miss")
+             self.assertIn("recipe", units[name]["reason"])
+         self.assertEqual(units["sgl_ops_transformer_dsv4"]["status"], "key")
++        # A profile choosing a different interpreter is not a runner relocation.
++        cfg["commands"][1][-1] = "{jobs}"
++        write(path, json.dumps(cfg).replace("{python}", "/custom/python3"))
++        units = self.cli(self.consumer, "keys", arch="3510", jobs=32)
++        self.assertEqual(units["sgl_cann_recipes_infer"]["status"], "miss")
+ 
+     def test_foreign_host_and_pre_normalization_lock_are_misses(self):
+         self.seed_and_lock(REGULAR)
+@@ -314,18 +383,18 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+             seen = self.cli(self.consumer, "restore", jobs=jobs)[REGULAR]
+             self.assertEqual(seen["status"], "miss")
+             self.assertNotIn("key", seen)
+-            self.assertIn("manual seed", seen["reason"])
++            self.assertIn("legacy lock", seen["reason"])
+ 
+     def test_release_cache_diagnoses_environment_and_single_recipe_changes(self):
+         write(self.sdk / "version.cfg", "version=9.2.0\n")
+         target = dict(arch="3510", jobs=32)
+         planned = self.seed_and_lock(**target)
+         expected_env = json.loads(self.lock.read_text())["build_environment_sha256"]
+-        units = self.cli(self.consumer, "keys", **target, image=OTHER)
++        units = self.cli(self.consumer, "keys", **target, env_id=OTHER)
+         self.assertEqual(set(units), planned)
+         for unit in units.values():
+             self.assertEqual(unit["status"], "miss")
+-            self.assertIn("installed packages", unit["reason"])
++            self.assertIn("Torch ABI", unit["reason"])
+             self.assertNotEqual(unit["build_environment_sha256"], expected_env)
+ 
+         path = (
+@@ -437,7 +506,7 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+                     self.environment,
+                     ARCH_VERSION="3510",
+                     CANN_VERSION="9.2.0",
+-                    BUILD_ENV_ID=IMAGE,
++                    BUILD_ENV_ID=ENV_ID,
+                     GITHUB_WORKSPACE=str(area),
+                     GITHUB_OUTPUT=str(area / "outputs"),
+                     **env,
+@@ -448,13 +517,29 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+         seed = self.base / "seed-job"
+         transfer = seed / ".third-party-ci"
+         (transfer / "bundles").mkdir(parents=True)
+-        workflow(self.producer, seed, "seed")
+-        self.lock = transfer / "artifacts.json"
++        self.make_lock(self.producer, arch="3510", jobs=16)
++        self.store = transfer / "objects"
++        for unit in self.cli(self.producer, "export", arch="3510").values():
++            key = unit["key"]
++            subprocess.run(
++                [
++                    sys.executable,
++                    "-B",
++                    str(tool.with_name("third_party_cache_bundle.py")),
++                    "pack",
++                    str(self.store / key),
++                    str(transfer / "bundles" / (key + ".zip")),
++                ],
++                check=True,
++            )
+         keys = {
+             name: row["key"]
+             for name, row in self.cli(self.consumer, "keys", arch="3510").items()
+         }
+         self.assertEqual(set(keys), set(planned))
++        self.assertCountEqual(
++            json.loads(self.lock.read_bytes())["bundle_keys"], keys.values()
++        )
+         self.assertEqual(
+             {x.stem for x in (transfer / "bundles").glob("*.zip")}, set(keys.values())
+         )
+@@ -517,7 +602,7 @@ class ThirdPartyCICacheTest(unittest.TestCase):
+         result = self.cli(self.consumer, "restore", "--unit", REGULAR)
+         self.assertEqual(result[REGULAR]["status"], "restored")
+         self.assertTrue(self.native(self.consumer, "read", REGULAR)[REGULAR])
+-        other_env = self.cli(self.consumer, "restore", "--unit", REGULAR, image=OTHER)
++        other_env = self.cli(self.consumer, "restore", "--unit", REGULAR, env_id=OTHER)
+         self.assertEqual(other_env[REGULAR]["status"], "miss")
+         self.assertFalse(self.native(self.consumer, "read", REGULAR)[REGULAR])
+ 
+@@ -571,6 +656,47 @@ class CacheWorkflowTests(unittest.TestCase):
+         self.workflow = importlib.util.module_from_spec(spec)
+         spec.loader.exec_module(self.workflow)
+ 
++    def test_environment_id_tracks_toolchain_and_torch_without_package_inventory(self):
++        torch = mock.Mock(__version__="2.13.0")
++        torch.compiled_with_cxx11_abi.return_value = False
++        versions = {"torch-npu": "2.13.0", "pytest": "8.0.0"}
++
++        def identity():
++            with contextlib.redirect_stdout(io.StringIO()) as log:
++                self.workflow.identity()
++            line = log.getvalue().splitlines()[-1]
++            return json.loads(line[line.index("{") :])
++
++        with (
++            tempfile.TemporaryDirectory() as tmp,
++            mock.patch.dict(sys.modules, torch=torch),
++            mock.patch.dict(os.environ, CC="cc", CXX="c++"),
++            mock.patch.object(self.workflow, "version", versions.__getitem__),
++            mock.patch.object(subprocess, "check_output") as probe,
++        ):
++            runtime = Path(tmp) / "libstdc++.so.6"
++            write(runtime, "v1")
++            tools = {
++                ("cc", "--version"): "gcc 12",
++                ("c++", "--version"): "g++ 12",
++                ("c++", "-print-file-name=libstdc++.so.6"): str(runtime),
++            }
++            # Any unrelated package inventory command (e.g. dpkg-query) fails.
++            probe.side_effect = lambda args, **kwargs: tools[tuple(args)]
++            original = identity()
++            versions["pytest"] = "8.0.1"
++            self.assertEqual(identity(), original)
++            with mock.patch.object(torch, "__version__", "2.15.0"):
++                self.assertNotEqual(identity(), original)
++            with mock.patch.dict(versions, {"torch-npu": "2.15.0"}):
++                self.assertNotEqual(identity(), original)
++            with mock.patch.object(torch.compiled_with_cxx11_abi, "return_value", True):
++                self.assertNotEqual(identity(), original)
++            with mock.patch.dict(tools, {("c++", "--version"): "g++ 13"}):
++                self.assertNotEqual(identity(), original)
++            write(runtime, "v2")
++            self.assertNotEqual(identity(), original)
++
+     def test_transfer_steps_follow_unit_count_and_reject_invalid_keys(self):
+         keys = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(5)]
+         with (
+@@ -591,7 +717,7 @@ class CacheWorkflowTests(unittest.TestCase):
+                 steps = json.loads(action.read_text())["runs"]["steps"]
+                 self.assertEqual(
+                     [step["with"]["key"] for step in steps],
+-                    [f"sgl-ci-tp-bundle-v2-{key}" for key in keys],
++                    [f"sgl-ci-tp-bundle-v3-{key}" for key in keys],
+                 )
+                 for step, key in zip(steps, keys):
+                     self.assertEqual(
+@@ -608,62 +734,10 @@ class CacheWorkflowTests(unittest.TestCase):
+                 output.assert_called_once_with("transfer", "true")
+                 output.reset_mock()
+ 
+-    def test_all_release_targets_require_individual_image_and_lock(self):
+-        versions = ("9.2.0", "9.3.0")
+-        matrix = list(product(versions, ("a3", "950"), ("x86_64", "aarch64")))
+-        targets = {
+-            "-".join(row): {"image": f"registry/ci-{i}@" + IMAGE, "lock": OTHER}
+-            for i, row in enumerate(matrix)
+-        }
+-        result = {}
+-        with (
+-            mock.patch.dict(os.environ, {"SITE_CONFIG": json.dumps(targets)}),
+-            mock.patch.object(self.workflow, "output", side_effect=result.__setitem__),
+-        ):
+-            self.workflow.release_targets()
+-            self.assertEqual(json.loads(result["targets"]), targets)
+-            for sdk, hardware, host in matrix:
+-                name = f"{sdk}-{hardware}-{host}"
+-                for operation in ("seed", "consume"):
+-                    result.clear()
+-                    os.environ.update(
+-                        CANN_VERSION=sdk,
+-                        NPU_HARDWARE=hardware,
+-                        RELEASE_ARCH=host,
+-                        REQUESTED_OPERATION=operation,
+-                    )
+-                    self.workflow.configure()
+-                    self.assertEqual(result["image"], targets[name]["image"])
+-                    self.assertEqual(result["host"], host)
+-                    self.assertEqual(result["profile"], "release")
+-                    self.assertEqual(
+-                        result["arch"], "2201" if hardware == "a3" else "3510"
+-                    )
+-                    self.assertIn(
+-                        "X64" if host == "x86_64" else "ARM64",
+-                        json.loads(result["runner"]),
+-                    )
+-            del targets[name]["lock"]
+-            targets["9.2.0-a3"] = {"image": "registry/ci@" + IMAGE}
+-            os.environ["SITE_CONFIG"] = json.dumps(targets)
+-            self.workflow.release_targets()
+-            self.assertEqual(len(json.loads(result["targets"])), 7)
+-            with self.assertRaises(SystemExit):
+-                self.workflow.configure()
+-            os.environ.update(
+-                CANN_VERSION="9.2.0",
+-                NPU_HARDWARE="a3",
+-                RELEASE_ARCH="",
+-                REQUESTED_OPERATION="",
+-            )
+-            result.clear()
+-            self.workflow.configure()
+-            self.assertEqual(result, {})
+-
+-    def test_manual_consume_requires_exact_setup_hits(self):
++    def test_verification_requires_exact_setup_hits(self):
+         with (
+             tempfile.TemporaryDirectory() as tmp,
+-            mock.patch.dict(os.environ, APPROVED_LOCK=IMAGE),
++            mock.patch.dict(os.environ, APPROVED_LOCK=ENV_ID),
+             mock.patch.object(
+                 self.workflow,
+                 "cli",
+@@ -681,98 +755,6 @@ class CacheWorkflowTests(unittest.TestCase):
+                 with self.assertRaisesRegex(ValueError, "Expected full"):
+                     self.workflow.check_hits(path)
+ 
+-    def test_dependency_receipt_requires_matching_inputs_and_tools(self):
+-        workflow = self.workflow
+-        with tempfile.TemporaryDirectory() as tmp:
+-            root = Path(tmp)
+-            sdk = root / "sdk"
+-            write(sdk / "version.cfg", "version=9.2.0\n")
+-            scripts = tuple(str(root / name) for name in workflow.INSTALL_SCRIPTS)
+-            for name in scripts:
+-                write(Path(name), "installer revision 1")
+-            workflow.PREPARED_RECEIPT = root / "image/receipt.json"
+-            workflow.INSTALL_SCRIPTS = scripts
+-            env = {
+-                "ASCEND_HOME_PATH": str(sdk),
+-                "CANN_VERSION": "9.2.0",
+-                "NPU_HARDWARE": "950",
+-                "EXPECTED_HOST": "x86_64",
+-            }
+-            packages = {
+-                "torch",
+-                "torch-npu",
+-                "triton-ascend",
+-                "setuptools",
+-                "wheel",
+-                "build",
+-                "pybind11",
+-            }
+-            inventory = {
+-                "python_packages": [(p, "1") for p in sorted(packages)],
+-                "dpkg": ["compiler-12"],
+-                "torch_cxx11_abi": False,
+-            }
+-            with (
+-                mock.patch.dict(os.environ, env),
+-                mock.patch.dict(
+-                    sys.modules, {"torch": mock.Mock(__version__="2.13.0")}
+-                ),
+-                mock.patch.object(
+-                    sys, "path", [str(PROJECT / "python/sgl_kernel_npu"), *sys.path]
+-                ),
+-                mock.patch.object(workflow.platform, "machine", return_value="x86_64"),
+-                mock.patch.object(
+-                    workflow, "installed_environment", return_value=inventory
+-                ),
+-                mock.patch.object(
+-                    workflow.subprocess, "check_output", return_value="tool v1"
+-                ) as tool,
+-            ):
+-                self.assertFalse(workflow.prepared())
+-                workflow.record_preparation()
+-                self.assertTrue(workflow.prepared())
+-                with mock.patch.object(sys.modules["torch"], "__version__", "2.13.1"):
+-                    self.assertFalse(workflow.prepared())
+-                write(sdk / "compiler/version.info", "build=B062")
+-                self.assertFalse(workflow.prepared())
+-                (sdk / "compiler/version.info").unlink()
+-                for name in scripts:
+-                    Path(name).write_text("installer revision 2")
+-                    self.assertFalse(workflow.prepared())
+-                    Path(name).write_text("installer revision 1")
+-                for field, value in (
+-                    ("CANN_VERSION", "9.1.0"),
+-                    ("EXPECTED_HOST", "aarch64"),
+-                    ("NPU_HARDWARE", "a3"),
+-                    ("TRITON_ASCEND_WHL", "custom.whl"),
+-                    ("TILELANG_ASCEND_WHL", "custom.whl"),
+-                ):
+-                    with mock.patch.dict(os.environ, {field: value}):
+-                        self.assertFalse(workflow.prepared())
+-                inventory["dpkg"] = ["compiler-13"]
+-                with contextlib.redirect_stdout(io.StringIO()) as log:
+-                    self.assertFalse(workflow.prepared())
+-                self.assertIn("changed fields: dpkg", log.getvalue())
+-                inventory["dpkg"] = ["compiler-12"]
+-                inventory["torch_cxx11_abi"] = True
+-                self.assertFalse(workflow.prepared())
+-                inventory["torch_cxx11_abi"] = False
+-                tool.side_effect = FileNotFoundError("compiler unavailable")
+-                self.assertFalse(workflow.prepared())
+-                tool.side_effect = None
+-                self.assertTrue(workflow.prepared())
+-                with mock.patch.object(Path, "read_text", side_effect=PermissionError):
+-                    self.assertFalse(workflow.prepared())
+-                with mock.patch.dict(
+-                    os.environ, CACHE_PROFILE="release", NPU_HARDWARE="a3"
+-                ):
+-                    self.assertFalse(workflow.prepared())
+-                    inventory["python_packages"].remove(("triton-ascend", "1"))
+-                    workflow.record_preparation()
+-                    self.assertTrue(workflow.prepared())
+-                workflow.PREPARED_RECEIPT.write_text("{")
+-                self.assertFalse(workflow.prepared())
+-
+ 
+ if __name__ == "__main__":
+     if sys.argv[1:2] == ["--native-fixture"]:

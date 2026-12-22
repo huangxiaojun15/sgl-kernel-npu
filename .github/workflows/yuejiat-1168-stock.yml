@@ -1,0 +1,256 @@
+name: Kernel 1168 - stock image 950 cache
+on:
+  push:
+    branches: [ci/yuejiat/third-party-build-cache]
+    paths:
+      - .github/workflows/yuejiat-1168-stock.yml
+      - .github/benchmark1168/stock.patch
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PHASE: produce
+  CANN_VERSION: '9.2.0'
+  NPU_HARDWARE: '950'
+  ARCH_VERSION: '3510'
+  EXPECTED_HOST: x86_64
+  CACHE_PROFILE: release
+  BUILD_JOBS: '32'
+  CANDIDATE: cd32c82e3cb79b63663121fab2bc4842cd4316a1
+  PATCH_SHA256: 9942692b6a678e6158f5410304a2e1950ac20fc09ee5e864fd176b45698d9381
+  HELPER: .github/scripts/third_party_cache_workflow.py
+
+jobs:
+  select:
+    if: >-
+      github.repository == 'huangxiaojun15/sgl-kernel-npu' &&
+      github.ref == 'refs/heads/ci/yuejiat/third-party-build-cache' &&
+      github.event_name == 'push' && github.actor == 'yuejiat0416' &&
+      github.triggering_actor == 'yuejiat0416' &&
+      !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    cache-mode: read
+    outputs:
+      phase: ${{ steps.choose.outputs.phase }}
+    steps:
+      - id: choose
+        run: |
+          [[ "$PHASE" == produce || "$PHASE" == consume ]]
+          echo "phase=$PHASE" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Publish 950 third-party bundles on the stock image
+    needs: select
+    if: needs.select.outputs.phase == 'produce'
+    runs-on: &runner [self-hosted, Linux, X64, cpu]
+    cache-mode: write
+    timeout-minutes: 360
+    container: &stock
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:9.2.0-950-ubuntu22.04-py3.12
+    outputs:
+      lock: ${{ steps.increment.outputs.lock || steps.previous.outputs.lock }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: yuejiat0416/sgl-kernel-npu
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - &harness
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          sparse-checkout: .github/benchmark1168
+          persist-credentials: false
+      - &prepare
+        name: Check the patch and point discovery at this experiment only
+        run: |
+          test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$CANDIDATE"
+          patch=harness/.github/benchmark1168/stock.patch
+          echo "$PATCH_SHA256  $patch" | sha256sum --check -
+          git -c safe.directory="$PWD" apply --check "$patch"
+          git -c safe.directory="$PWD" apply "$patch"
+          for path in build/third_party .third-party-ci output; do
+            test ! -e "$path" && test ! -L "$path" || exit 1
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path(".github/scripts/third_party_activation.py")
+          text = path.read_text()
+          for old, new in (
+              ('BRANCH = "main"', 'BRANCH = "ci/yuejiat/third-party-build-cache"'),
+              ('WORKFLOW = ".github/workflows/third-party-refresh.yml"',
+               'WORKFLOW = ".github/workflows/yuejiat-1168-stock.yml"'),
+          ):
+              if text.splitlines().count(old) != 1 or text.count(old) != 1:
+                  raise SystemExit(f"Unexpected activation helper: {old}")
+              text = text.replace(old, new, 1)
+          path.write_text(text)
+          PY
+      - &install
+        name: Install the stock Release dependencies in a fresh job
+        run: bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
+      - uses: ./.github/actions/restore-third-party
+        id: previous
+      - id: increment
+        name: Build only missing units and prepare the manifest
+        env:
+          APPROVED_LOCK: ${{ steps.previous.outputs.lock }}
+          BUILD_ENV_ID: ${{ steps.previous.outputs.environment }}
+        run: |
+          meter=.github/scripts/release_build_resources.py
+          python3 -ISu "$meter" start
+          {
+            (time -p python3 "$HELPER" refresh >&3 3>&-) |
+              { python3 -ISu "$meter" >&2 || :; }
+            exit "${PIPESTATUS[0]}"
+          } 3>&1
+      - name: Publish new or repaired bundles
+        if: steps.increment.outputs.transfer == 'true'
+        uses: ./.third-party-ci/publish-bundles
+      - uses: ./.github/actions/publish-cache-entry
+        with:
+          key: sgl-ci-tp-candidate-v3-${{ steps.increment.outputs.lock || steps.previous.outputs.lock }}
+          path: .third-party-ci/artifacts.json
+
+  verify:
+    name: Independently read back all four units and validate the wheel
+    needs: build
+    runs-on: *runner
+    container: *stock
+    cache-mode: read
+    timeout-minutes: 360
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+        with:
+          repository: yuejiat0416/sgl-kernel-npu
+          ref: ${{ env.CANDIDATE }}
+          submodules: recursive
+          persist-credentials: false
+      - *harness
+      - *prepare
+      - *install
+      - name: Restore the producer's candidate
+        id: restored
+        uses: ./.github/actions/restore-third-party
+        with:
+          candidate: ${{ needs.build.outputs.lock }}
+      - name: Check the candidate digest
+        env:
+          EXPECTED: ${{ needs.build.outputs.lock }}
+          RECEIVED: ${{ steps.restored.outputs.lock }}
+        run: test -n "$EXPECTED" && test "$RECEIVED" = "$EXPECTED"
+      - &check
+        id: smoke
+        name: Demand 4/4 cache hits and assemble, install and load the wheel
+        env:
+          APPROVED_LOCK: ${{ steps.restored.outputs.lock }}
+          BUILD_ENV_ID: ${{ steps.restored.outputs.environment }}
+        run: |
+          test -n "$APPROVED_LOCK"
+          manifest=.third-party-ci/artifacts.json
+          python3 - "$manifest" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              names = [unit["name"] for unit in json.load(f)["units"]]
+          if len(names) != 4 or len(set(names)) != 4:
+              raise SystemExit(f"Unexpected 950 manifest: {names}")
+          print("Expected 950 units:", *names)
+          PY
+          python3 "$HELPER" verify-restored
+          meter=.github/scripts/release_build_resources.py
+          python3 -ISu "$meter" start
+          {
+            (time -p python3 "$HELPER" verify-wheel >&3 3>&-) |
+              { python3 -ISu "$meter" >&2 || :; }
+            test "${PIPESTATUS[0]}" -eq 0
+          } 3>&1
+          echo "${APPROVED_LOCK#sha256:}  $manifest" | sha256sum --check -
+      - name: Make this verified manifest discoverable by the next push
+        if: >-
+          steps.smoke.outputs.verified == needs.build.outputs.lock &&
+          github.ref == 'refs/heads/ci/yuejiat/third-party-build-cache'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sgl-ci-tp-verified-v3-9.2.0-950-x86_64
+          path: .third-party-ci/artifacts.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  consume:
+    name: Discover the earlier run without an injected manifest or digest
+    needs: select
+    if: needs.select.outputs.phase == 'consume'
+    runs-on: *runner
+    container: *stock
+    cache-mode: read
+    timeout-minutes: 360
+    steps:
+      - *checkout
+      - *harness
+      - *prepare
+      - *install
+      - name: Discover and restore on a new push
+        uses: ./.github/actions/restore-third-party
+        id: restored
+      - *check
+
+  pr-consume:
+    name: Require the PR build at -j16 to reuse the four Release units
+    needs: consume
+    runs-on: *runner
+    container: *stock
+    cache-mode: read
+    timeout-minutes: 180
+    env:
+      CACHE_PROFILE: pr
+      BUILD_JOBS: '16'
+      GITHUB_PROXY_URL: "https://gh-proxy.test.osinfra.cn/"
+    steps:
+      - *checkout
+      - *harness
+      - *prepare
+      - name: Install the PR dependencies before checking the cache
+        run: |
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/sgl-1168-pr.gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$GIT_CONFIG_GLOBAL" >> "$GITHUB_ENV"
+          pip install uv
+          bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
+          bash scripts/prepare_kernel_tests.sh --dependencies-only
+      - name: Discover the earlier verified Release manifest for the PR build
+        uses: ./.github/actions/restore-third-party
+        id: restored
+      - name: Verify restored dependencies, then build and install the PR wheel
+        env:
+          APPROVED_LOCK: ${{ steps.restored.outputs.lock }}
+          BUILD_ENV_ID: ${{ steps.restored.outputs.environment }}
+        run: |
+          test -n "$APPROVED_LOCK"
+          python3 "$HELPER" verify-restored
+          log="$RUNNER_TEMP/sgl-1168-pr-build.log"
+          meter=.github/scripts/release_build_resources.py
+          python3 -ISu "$meter" start
+          {
+            (time -p bash scripts/prepare_kernel_tests.sh --build-only 2>&1 | tee "$log" >&3 3>&-) |
+              { python3 -ISu "$meter" >&2 || :; }
+            test "${PIPESTATUS[0]}" -eq 0
+          } 3>&1
+          python3 - "$log" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, ".github/scripts")
+          from third_party_cache_workflow import LOCK, check_hits
+          names = [item["name"] for item in json.loads(LOCK.read_bytes())["units"]]
+          if len(names) != 4 or len(set(names)) != 4:
+              raise SystemExit(f"Unexpected 950 manifest: {names}")
+          check_hits(Path(sys.argv[1]))
+          PY
+          echo "${APPROVED_LOCK#sha256:}  .third-party-ci/artifacts.json" | sha256sum --check -
