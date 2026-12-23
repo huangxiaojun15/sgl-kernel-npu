@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [aarch64]
+        arch: [x86_64, aarch64]
         npu_hardware: [a3, '950']
         cann_version: ['9.3.0']
         include:
