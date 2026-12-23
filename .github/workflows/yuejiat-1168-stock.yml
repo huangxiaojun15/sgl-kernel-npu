@@ -225,6 +225,7 @@ jobs:
           pip install uv
           bash scripts/npu_ci_install_dependency.sh --cann-version "$CANN_VERSION"
           bash scripts/prepare_kernel_tests.sh --dependencies-only
+          echo "LD_LIBRARY_PATH=$ASCEND_HOME_PATH/runtime/lib64/stub:$LD_LIBRARY_PATH:$ASCEND_HOME_PATH/$(arch)-linux/devlib" >> "$GITHUB_ENV"
       - name: Discover the earlier verified Release manifest for the PR build
         uses: ./.github/actions/restore-third-party
         id: restored
