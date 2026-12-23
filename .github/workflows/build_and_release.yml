@@ -2,11 +2,6 @@ name: Build and Nightly SGL-Kernel-NPU
 
 on:
   workflow_dispatch:
-    inputs:
-      image_version:
-        description: CANN image version (for example, 9.3.0.P250)
-        required: true
-        type: string
 
 jobs:
   build-and-release:
@@ -22,8 +17,6 @@ jobs:
         npu_hardware: [a3, '950']
         cann_version: ['9.3.0']
         include:
-          - cann_version: '9.3.0'
-            image_version: ${{ github.event.inputs.image_version || '9.3.0.P250' }}
           - arch: x86_64
             runner_arch: X64
           - arch: aarch64
