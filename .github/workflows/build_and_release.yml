@@ -24,9 +24,10 @@ jobs:
         include:
           - cann_version: '9.3.0'
             image_version: ${{ github.event.inputs.image_version || '9.3.0.P250' }}
+          - arch: x86_64
+            runner_arch: X64
           - arch: aarch64
             runner_arch: ARM64
-            release_label: release-arm
 
     runs-on:
       - self-hosted
