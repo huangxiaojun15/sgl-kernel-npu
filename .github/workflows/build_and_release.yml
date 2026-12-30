@@ -25,6 +25,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.inputs.pr_number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
+# test
 jobs:
   check-paths:
     runs-on: ubuntu-latest
