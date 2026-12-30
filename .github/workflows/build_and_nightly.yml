@@ -124,3 +124,4 @@ jobs:
         run: |
           obsutil config -i=${OBS_ACCESS_KEY} -k=${OBS_SECRET_KEY} -e=obs.cn-southwest-2.myhuaweicloud.com
           obsutil cp output/*.zip "obs://sglang-npu/kernel-npu/$(date +%Y%m%d)/" -f
+          obsutil chattri obs://sglang-npu/kernel-npu/$(date +%Y%m%d)/ -r -f -acl=public-read
