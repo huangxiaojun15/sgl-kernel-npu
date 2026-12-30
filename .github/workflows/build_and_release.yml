@@ -40,17 +40,11 @@ jobs:
           - cann_version: '9.2.0'
             image_version: '9.2.0'
           - arch: x86_64
-            runner_arch: X64
-            release_label: release-x86
+            runner_label: linux-amd64-cpu-4
           - arch: aarch64
-            runner_arch: ARM64
-            release_label: release-arm
+            runner_label: linux-aarch64-cpu-4
 
-    runs-on:
-      - self-hosted
-      - Linux
-      - ${{ matrix.runner_arch }}
-      - cpu
+    runs-on: ${{ matrix.runner_label }}
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:${{ matrix.image_version }}-${{ matrix.npu_hardware }}-ubuntu22.04-py3.12
     env:
