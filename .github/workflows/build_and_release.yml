@@ -20,7 +20,7 @@ on:
       - .github/scripts/release_build_resources.py
       - config.ini
       - build.sh
-
+#tell me
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   # Adding an unrelated label must not cancel an in-progress build: the new
