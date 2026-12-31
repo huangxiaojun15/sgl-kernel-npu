@@ -1,14 +1,3 @@
-# syntax=docker/dockerfile:1
-#
-# 在 buildkitd worker 上构建 sgl-kernel-npu 的 wheel 产物。
-# .github/workflows/build_and_release.yml 用 docker/build-push-action@v7
-# 把本文件交给 buildkitd 执行（job pod postStart 已配好 buildx remote builder）。
-# 最后用 scratch 收尾 stage 只导出 wheel，避免 type=local 把整个 CANN rootfs
-# 拉回 job 容器。
-#
-# 缓存：依赖安装层与源码隔离（先只拷 install 脚本、后拷全仓），配合 workflow
-# 的 cache-from/to（type=registry），kernel 源码变更时 apt/pip/torch 层仍可命中。
-
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE} AS build
 
