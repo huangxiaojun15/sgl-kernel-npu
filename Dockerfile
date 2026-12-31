@@ -20,22 +20,6 @@ RUN bash .github/scripts/release_kernel.sh python3 setup.py \
       --arch-version "$ARCH_VERSION" --ops all --artifact wheel \
       --jobs "$BUILD_JOBS"
 
-# 等价原 workflow 的 "Build Torch-Memory-Saver" 步骤
-RUN bash --login -c \
-  'export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}" && \
-   ./build.sh -a memory-saver'
-
-# 等价原 workflow 的 "Build DeepEP for a3 / 950" 步骤（仅 CANN 9.2.0 触发；
-# 950 → arch-version 3510，a3 → 2201）
-RUN bash --login -c '
-  export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/runtime/lib64/stub:${LD_LIBRARY_PATH}"
-  if [ "$CANN_VERSION" = "9.2.0" ]; then
-    if [ "$ARCH_VERSION" = "3510" ]; then
-      ./build.sh -a deepep Ascend950
-    else
-      ./build.sh -a deepep
-    fi
-  fi'
 
 # 导出构建时 torch/python 版本，供 job 侧 Pack 步骤命名 zip（job 容器不装 torch）
 RUN TORCH_VERSION="$(TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
