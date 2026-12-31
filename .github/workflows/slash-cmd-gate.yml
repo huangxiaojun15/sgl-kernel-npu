@@ -138,10 +138,13 @@ jobs:
       needs.cmd-gate.outputs.is_authorized == 'true' &&
       (needs.cmd-gate.outputs.command == 'run_ci' || needs.cmd-gate.outputs.command == 'run-ci')
 
+    # GITHUB_TOKEN checks the target of the API call: adding labels to and
+    # commenting on a PR need `pull-requests: write`; `issues: write` alone is
+    # not accepted for a PR target (it covers repo labels and issues).
     permissions:
       actions: write
       issues: write
-      pull-requests: read
+      pull-requests: write
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
