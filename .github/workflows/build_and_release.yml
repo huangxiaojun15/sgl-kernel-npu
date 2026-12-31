@@ -51,7 +51,7 @@ jobs:
     container:
       # job 容器只做编排（checkout + docker buildx + 产物打包），编译在 buildkitd worker 上；
       # 镜像需可被 amd64/arm64 节点同时拉取。
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:9.3.0.P250-a3-ubuntu22.04-py3.12
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann/cann:${{ matrix.image_version }}-${{ matrix.npu_hardware }}-ubuntu22.04-py3.12
     env:
       BUILD_JOBS: ${{ matrix.arch == 'aarch64' && '16' || '32' }}
       ARCH_VERSION: ${{ matrix.npu_hardware == '950' && '3510' || '2201' }}
